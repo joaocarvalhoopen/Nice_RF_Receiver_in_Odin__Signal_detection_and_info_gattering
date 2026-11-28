@@ -8,7 +8,7 @@ blind modulation classifier, Portugal Citizen Band (CB 27 MHz) receiver, FM Broa
 plus RDS decoder, CW Morse decoder and circular RAM IQ/WAV recorder for SDRplay SDR -
 Software Defined Radio hardware. It has many modulations and many filters of bandwith,
 and custom freq_start and freq_end of the filters, and it also has, 3 noise reduction filters,
-and it also has a pass band filter on the final audio. <br>
+and it also has a pass band filter on the final audio. I beleave that it's operational frequency range is from 10 kHz to 2 GHz. <br>
 <br>
 It has has the following demodulations:
 
