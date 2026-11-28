@@ -43,11 +43,11 @@ It has has the following demodulations:
 ## The story
 Some 2 weeks ago, in a weekend, I saw some youtube videos about a radio
 that I really liked, it's a old radio, it first came out 20 years back.
-It waits 20 Kg, and its only a receiver radio, just like the small ones
+It weigts 20 Kg, and its only a receiver radio, just like the small ones
 used by old people to ear futeboll. But the specs and the controlls of
 this thing where just from another world!!! <br>
 So I decided that I would buy one second hand, it is 20 years old technology
-and waights 20 KG, the majority of people would not be interested in it,
+and weights 20 KG, the majority of people would not be interested in it,
 so it should be really inexpensive! Right?<br>
 Wrong!<br>
 When it was new I beleave that it was sold for 14_000 to 20_000 euros.
