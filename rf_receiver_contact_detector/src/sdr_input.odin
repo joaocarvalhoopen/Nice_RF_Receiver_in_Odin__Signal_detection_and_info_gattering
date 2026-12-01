@@ -57,6 +57,7 @@ SDR_Input :: struct {
 	// Overload & ADC telemetry (updated atomically / under lock)
 	overload_count  : u64,
 	overload_flag   : bool, // Signals DSP thread to step gRdB and reset integration
+	last_guard_ms   : i64,  // Cooldown timestamp (ms) between automatic ADC overload backoff steps
 	device_removed  : bool,
 	total_samples   : u64,
 	dropped_samples : u64,
@@ -216,7 +217,31 @@ sdr_input_total_gr_db :: proc(s: ^SDR_Input) -> f64 {
 	return f64(s.if_gr_db) + f64(s.lna_state) * 3.0
 }
 
-// Returns maximum legal LNA attenuation index for the detected SDRplay RSP hardware model.
+// Returns maximum legal LNA attenuation index for the detected SDRplay RSP model & RF frequency band.
+sdr_max_lna_state_for_freq :: proc(hw_ver: u8, freq_hz: f64) -> u8 {
+	switch hw_ver {
+	case sdr.SDRPLAY_RSPdx_ID, sdr.SDRPLAY_RSPdxR2_ID:
+		// Exact SDRplay API v3.15 RSPdx / RSPdx-R2 LNA state limits per band
+		if freq_hz < 12_000_000.0  { return 18 } // 19 states (0..18)
+		if freq_hz < 50_000_000.0  { return 19 } // 20 states (0..19)
+		if freq_hz < 60_000_000.0  { return 24 } // 25 states (0..24)
+		if freq_hz < 250_000_000.0 { return 26 } // 27 states (0..26) - FM / Air / 2m / DAB!
+		if freq_hz < 420_000_000.0 { return 20 } // 21 states (0..20)
+		if freq_hz < 1_000_000_000.0 { return 20 }
+		return 18                                // 19 states (0..18) L-band
+	case sdr.SDRPLAY_RSP1A_ID, sdr.SDRPLAY_RSP1B_ID, sdr.SDRPLAY_RSPduo_ID:
+		if freq_hz < 60_000_000.0  { return 6 }
+		if freq_hz < 420_000_000.0 { return 9 }
+		if freq_hz < 1_000_000_000.0 { return 9 }
+		return 8
+	case sdr.SDRPLAY_RSP2_ID:
+		if freq_hz >= 420_000_000.0 { return 5 }
+		return 8
+	}
+	return 4
+}
+
+// Returns conservative cross-band maximum legal LNA index for the detected SDRplay RSP hardware model.
 sdr_max_lna_state :: proc(hw_ver: u8) -> u8 {
 	switch hw_ver {
 	case sdr.SDRPLAY_RSPdx_ID, sdr.SDRPLAY_RSPdxR2_ID:
@@ -404,7 +429,7 @@ sdr_input_close :: proc(s: ^SDR_Input) {
 	s.ring = nil
 }
 
-// Runtime frequency / bandwidth update while streaming.
+// Runtime frequency / bandwidth / notch update while streaming.
 sdr_input_retune :: proc(s: ^SDR_Input, new_center_hz: f64, span_hz: f64) -> bool {
 	if !s.streaming || s.params == nil || s.params.rxChannelA == nil {
 		return false
@@ -419,10 +444,19 @@ sdr_input_retune :: proc(s: ^SDR_Input, new_center_hz: f64, span_hz: f64) -> boo
 		s.bw_type = new_bw
 		reason = sdr.ReasonForUpdateT(u32(reason) | u32(sdr.ReasonForUpdateT.Tuner_BwType))
 	}
+	// Ensure LNA state stays legal for the new frequency band on RSPdx/RSPdx-R2/RSP1A/RSP2!
+	max_lna := sdr_max_lna_state_for_freq(s.dev.hwVer, new_center_hz)
+	if s.lna_state > max_lna {
+		s.lna_state = max_lna
+		ch.tunerParams.gain.LNAstate = max_lna
+		reason = sdr.ReasonForUpdateT(u32(reason) | u32(sdr.ReasonForUpdateT.Tuner_Gr))
+	}
 	s.center_freq_hz = new_center_hz
+	s.last_guard_ms  = 0
 
-	// Update FM Broadcast Band Notch dynamically whenever entering or leaving Portugal FM (87.5-108 MHz)!
+	// Update FM Broadcast Band Notch (87.5-108 MHz) AND DAB Notch (165-245 MHz) dynamically!
 	ext := sdr.ReasonForUpdateExtension1T.None
+	notch_reason := sdr.ReasonForUpdateT.None
 	if dp != nil {
 		fm_on := should_enable_fm_notch(s.fm_notch_mode, new_center_hz)
 		fm_en: u8 = 1 if fm_on else 0
@@ -434,18 +468,42 @@ sdr_input_retune :: proc(s: ^SDR_Input, new_center_hz: f64, span_hz: f64) -> boo
 			ch.rspDuoTunerParams.rfNotchEnable = fm_en
 			switch s.dev.hwVer {
 			case sdr.SDRPLAY_RSPdx_ID, sdr.SDRPLAY_RSPdxR2_ID:
-				ext = .RspDx_RfNotchControl
+				ext = sdr.ReasonForUpdateExtension1T(u32(ext) | u32(sdr.ReasonForUpdateExtension1T.RspDx_RfNotchControl))
 			case sdr.SDRPLAY_RSP1A_ID, sdr.SDRPLAY_RSP1B_ID:
-				reason = sdr.ReasonForUpdateT(u32(reason) | u32(sdr.ReasonForUpdateT.Rsp1a_RfNotchControl))
+				notch_reason = sdr.ReasonForUpdateT(u32(notch_reason) | u32(sdr.ReasonForUpdateT.Rsp1a_RfNotchControl))
 			case sdr.SDRPLAY_RSP2_ID:
-				reason = sdr.ReasonForUpdateT(u32(reason) | u32(sdr.ReasonForUpdateT.Rsp2_RfNotchControl))
+				notch_reason = sdr.ReasonForUpdateT(u32(notch_reason) | u32(sdr.ReasonForUpdateT.Rsp2_RfNotchControl))
 			case sdr.SDRPLAY_RSPduo_ID:
-				reason = sdr.ReasonForUpdateT(u32(reason) | u32(sdr.ReasonForUpdateT.RspDuo_RfNotchControl))
+				notch_reason = sdr.ReasonForUpdateT(u32(notch_reason) | u32(sdr.ReasonForUpdateT.RspDuo_RfNotchControl))
+			}
+		}
+		dab_en: u8 = 1 if (s.rf_notch_auto && (new_center_hz < 165_000_000.0 || new_center_hz > 245_000_000.0)) else 0
+		if dp.rspDxParams.rfDabNotchEnable != dab_en {
+			dp.rspDxParams.rfDabNotchEnable = dab_en
+			dp.rsp1aParams.rfDabNotchEnable = dab_en
+			ch.rspDuoTunerParams.rfDabNotchEnable = dab_en
+			switch s.dev.hwVer {
+			case sdr.SDRPLAY_RSPdx_ID, sdr.SDRPLAY_RSPdxR2_ID:
+				ext = sdr.ReasonForUpdateExtension1T(u32(ext) | u32(sdr.ReasonForUpdateExtension1T.RspDx_RfDabNotchControl))
+			case sdr.SDRPLAY_RSP1A_ID, sdr.SDRPLAY_RSP1B_ID:
+				notch_reason = sdr.ReasonForUpdateT(u32(notch_reason) | u32(sdr.ReasonForUpdateT.Rsp1a_RfDabNotchControl))
+			case sdr.SDRPLAY_RSPduo_ID:
+				notch_reason = sdr.ReasonForUpdateT(u32(notch_reason) | u32(sdr.ReasonForUpdateT.RspDuo_RfDabNotchControl))
 			}
 		}
 	}
 
-	return sdr.sdrplay_api_Update(s.dev.dev, s.dev.tuner, reason, ext) == .Success
+	comb_reason := sdr.ReasonForUpdateT(u32(reason) | u32(notch_reason))
+	err := sdr.sdrplay_api_Update(s.dev.dev, s.dev.tuner, comb_reason, ext)
+	if err == .Success {
+		return true
+	}
+	// Fallback: apply tuner retune and hardware notch flags separately if combined update was rejected
+	ok_tuner := sdr.sdrplay_api_Update(s.dev.dev, s.dev.tuner, reason, .None) == .Success
+	if notch_reason != .None || ext != .None {
+		_ = sdr.sdrplay_api_Update(s.dev.dev, s.dev.tuner, notch_reason, ext)
+	}
+	return ok_tuner
 }
 
 // Runtime FM Broadcast Band-Stop Notch mode update (AUTO outside 87.5-108 MHz / Force ON / Force OFF).
@@ -563,7 +621,7 @@ sdr_input_update_gain :: proc(s: ^SDR_Input, policy: Gain_Policy, if_gr_db: i32,
 	ch := s.params.rxChannelA
 	s.gain_policy = policy
 	s.if_gr_db = math.clamp(if_gr_db, 20, 59)
-	s.lna_state = min(lna_state, sdr_max_lna_state(s.dev.hwVer))
+	s.lna_state = min(lna_state, sdr_max_lna_state_for_freq(s.dev.hwVer, s.center_freq_hz))
 
 	ch.tunerParams.gain.gRdB = s.if_gr_db
 	ch.tunerParams.gain.LNAstate = s.lna_state
@@ -609,26 +667,41 @@ sdr_input_read_complex :: proc(s: ^SDR_Input, dst: []complex128) -> int {
 	return take
 }
 
-// Check & clear overload flag; if overloaded under Fixed_Locked gain, step gRdB (or LNA) up cleanly.
+// Check & clear overload flag AND live ADC peak saturation; if overloaded or clipping
+// under Fixed_Locked gain, step IF GR / RF LNA attenuation aggressively until zero clipping!
 sdr_input_check_overload_guard :: proc(s: ^SDR_Input) -> bool {
 	if sync.atomic_load_explicit(&s.calibrating, .Acquire) {
 		return false
 	}
-	if !sync.atomic_exchange_explicit(&s.overload_flag, false, .Acq_Rel) {
+	hw_ovl := sync.atomic_exchange_explicit(&s.overload_flag, false, .Acq_Rel)
+	now_ms := now_unix_ms()
+	// Also guard directly on measured ADC peak (> -3.5 dBFS) because SDRplay PowerOverloadChange
+	// is edge-triggered and won't re-fire if a single step didn't clear deep FM-band saturation!
+	adc_hot := (s.adc_peak_dbfs > -3.5) && (now_ms - s.last_guard_ms >= 140)
+	if !hw_ovl && !adc_hot {
 		return false
 	}
 	if s.gain_policy == .Fixed_Locked {
-		max_lna := sdr_max_lna_state(s.dev.hwVer)
-		if s.if_gr_db < 56 {
-			new_gr := min(i32(59), s.if_gr_db + 3)
+		s.last_guard_ms = now_ms
+		max_lna := sdr_max_lna_state_for_freq(s.dev.hwVer, s.center_freq_hz)
+		severe := hw_ovl || (s.adc_peak_dbfs > -1.2)
+		if severe && s.if_gr_db >= 46 && s.lna_state < max_lna {
+			// Deep saturation -> step RF LNA attenuation up (by 2 when headroom is 0 dB!) & keep safe IF GR
+			inc: u8 = 2 if (s.lna_state + 2 <= max_lna) else 1
+			_ = sdr_input_update_gain(s, .Fixed_Locked, 42, s.lna_state + inc)
+		} else if s.if_gr_db < 56 {
+			step_gr: i32 = 8 if severe else 4
+			new_gr := min(i32(59), s.if_gr_db + step_gr)
 			_ = sdr_input_update_gain(s, .Fixed_Locked, new_gr, s.lna_state)
 		} else if s.lna_state < max_lna {
-			// IF GR maxed out while still overloading -> step RF LNA attenuation up & recenter GR!
-			_ = sdr_input_update_gain(s, .Fixed_Locked, 36, s.lna_state + 1)
+			inc: u8 = 2 if (severe && s.lna_state + 2 <= max_lna) else 1
+			_ = sdr_input_update_gain(s, .Fixed_Locked, 40, s.lna_state + inc)
+		} else {
+			return false
 		}
 		return true
 	}
-	return true
+	return hw_ovl
 }
 
 // One-Button Automatic Optimal Fixed Gain + RF LNA Calibration (with Safety Headroom Margin).
@@ -641,24 +714,26 @@ sdr_input_auto_calibrate_gain :: proc(s: ^SDR_Input) -> (lna: u8, gr: i32, peak_
 	sync.atomic_store_explicit(&s.calibrating, true, .Release)
 	defer sync.atomic_store_explicit(&s.calibrating, false, .Release)
 
-	max_lna := sdr_max_lna_state(s.dev.hwVer)
-	// Start conservatively so strong local FM broadcast transmitters cannot clip during probe!
-	cur_lna: u8 = min(u8(3), max_lna)
-	cur_gr: i32 = 44
+	max_lna := sdr_max_lna_state_for_freq(s.dev.hwVer, s.center_freq_hz)
+	// Start conservatively: higher RF attenuation in FM broadcast (85-110 MHz) so local towers
+	// converge cleanly in ~0.35-0.5s with zero clipping!
+	in_fm := !s.fm_notch_active && s.center_freq_hz >= 84_000_000.0 && s.center_freq_hz <= 112_000_000.0
+	cur_lna: u8 = min(u8(6) if in_fm else u8(3), max_lna)
+	cur_gr: i32 = 46 if in_fm else 40
 
 	target_peak :: -17.0 // Ideal pre-margin ADC peak (-17 dBFS)
 	measured_peak := -60.0
 
-	for step in 0 ..< 18 {
+	for step in 0 ..< 16 {
 		_ = step
 		_ = sync.atomic_exchange_explicit(&s.cal_ovl_flag, false, .Acq_Rel)
 		_ = sdr_input_update_gain(s, .Fixed_Locked, cur_gr, cur_lna)
 
-		// Let hardware gain settle 35 ms, then measure true ADC peak over 95 ms
-		time.sleep(35 * time.Millisecond)
+		// Let hardware gain settle 25 ms, then measure true ADC peak over 55 ms
+		time.sleep(25 * time.Millisecond)
 		sync.atomic_store_explicit(&s.cal_peak_abs, 0, .Release)
 		_ = sync.atomic_exchange_explicit(&s.cal_ovl_flag, false, .Acq_Rel)
-		time.sleep(95 * time.Millisecond)
+		time.sleep(55 * time.Millisecond)
 
 		ovl := sync.atomic_exchange_explicit(&s.cal_ovl_flag, false, .Acq_Rel)
 		pk := sync.atomic_load_explicit(&s.cal_peak_abs, .Acquire)
@@ -671,14 +746,14 @@ sdr_input_auto_calibrate_gain :: proc(s: ^SDR_Input) -> (lna: u8, gr: i32, peak_
 
 		if ovl || measured_peak > -11.5 {
 			// Too hot or ADC overloaded -> increase attenuation aggressively until zero overload!
-			if cur_gr < 48 && !ovl {
+			if cur_gr < 48 && !ovl && measured_peak < -3.0 {
 				excess := i32(math.ceil(max(4.0, measured_peak - target_peak)))
 				cur_gr = min(i32(55), cur_gr + excess)
 			} else if cur_lna < max_lna {
-				// Step RF LNA attenuation up (by 2 when hardware overload fires on strong local FM towers!)
-				lna_inc: u8 = 2 if (ovl && cur_lna + 2 <= max_lna) else 1
+				// Step RF LNA attenuation up (by 2 when hardware overload / hard clipping fires!)
+				lna_inc: u8 = 2 if ((ovl || measured_peak > -2.0) && cur_lna + 2 <= max_lna) else 1
 				cur_lna = min(max_lna, cur_lna + lna_inc)
-				cur_gr = 38 if ovl else 34
+				cur_gr = 42 if (ovl || measured_peak > -2.0) else 36
 			} else if cur_gr < 59 {
 				cur_gr = min(i32(59), cur_gr + 4)
 			} else {
@@ -691,7 +766,7 @@ sdr_input_auto_calibrate_gain :: proc(s: ^SDR_Input) -> (lna: u8, gr: i32, peak_
 				cur_lna -= 1
 				cur_gr = 36
 			} else if cur_gr > 20 {
-				delta := i32(math.clamp(math.round((target_peak - measured_peak) * 0.7), 2.0, 10.0))
+				delta := i32(math.clamp(math.round((target_peak - measured_peak) * 0.7), 2.0, 12.0))
 				cur_gr = max(i32(20), cur_gr - delta)
 			} else {
 				// Already at maximum clean sensitivity (LNA=0, gRdB=20) with zero overload!
@@ -707,9 +782,9 @@ sdr_input_auto_calibrate_gain :: proc(s: ^SDR_Input) -> (lna: u8, gr: i32, peak_
 	if measured_peak > -20.0 && cur_gr < 56 {
 		cur_gr = min(i32(59), cur_gr + 3)
 		_ = sdr_input_update_gain(s, .Fixed_Locked, cur_gr, cur_lna)
-		time.sleep(35 * time.Millisecond)
+		time.sleep(25 * time.Millisecond)
 		sync.atomic_store_explicit(&s.cal_peak_abs, 0, .Release)
-		time.sleep(90 * time.Millisecond)
+		time.sleep(55 * time.Millisecond)
 		pk := sync.atomic_load_explicit(&s.cal_peak_abs, .Acquire)
 		if pk > 0 {
 			measured_peak = 20.0 * math.log10(f64(pk) / SDR_FULL_SCALE)
@@ -720,6 +795,7 @@ sdr_input_auto_calibrate_gain :: proc(s: ^SDR_Input) -> (lna: u8, gr: i32, peak_
 	}
 	_ = sync.atomic_exchange_explicit(&s.overload_flag, false, .Acq_Rel)
 	s.overload_count = 0
+	s.last_guard_ms = now_unix_ms() + 180
 
 	return cur_lna, cur_gr, measured_peak, max(0.0, -measured_peak)
 }

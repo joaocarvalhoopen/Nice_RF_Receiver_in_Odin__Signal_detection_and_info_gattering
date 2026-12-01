@@ -472,13 +472,24 @@ sdr_adc_bit_depth :: proc(fs_hz: f64) -> int {
 	return 8
 }
 
-// Clean flat usable spectrum span (Hz) for a given SDRplay ADC sample rate
+// Clean flat usable spectrum span (Hz) for a given SDRplay ADC sample rate.
+// Respects BOTH 80% Nyquist anti-aliasing margin AND the hardware MSi001 analog IF filter passband
+// so the outer edges of the VFO window never sit in the analog IF stopband!
 sdr_usable_span_for_rate :: proc(fs_hz: f64) -> f64 {
-	// Respect both 80% Nyquist anti-aliasing margin and 8.0 MHz max analog IF filter
-	if fs_hz < 2_500_000.0 {
+	if fs_hz < 5_000_000.0 {
+		// Hardware analog IF filter is BW_1_536 for 2.0..4.8 MSPS (MSi001 has no 2..4 MHz IF step)
 		return min(0.80 * fs_hz, 1_536_000.0)
 	}
-	return min(0.80 * fs_hz, 8_000_000.0)
+	if fs_hz < 7_000_000.0 {
+		return min(0.80 * fs_hz, 4_800_000.0) // Flat inside BW_5_000
+	}
+	if fs_hz < 8_500_000.0 {
+		return min(0.80 * fs_hz, 5_800_000.0) // Flat inside BW_6_000
+	}
+	if fs_hz < 9_500_000.0 {
+		return min(0.80 * fs_hz, 6_800_000.0) // Flat inside BW_7_000
+	}
+	return min(0.80 * fs_hz, 7_800_000.0)     // Flat inside BW_8_000
 }
 
 // Preset entry pairing an SDRplay sample rate (Hz) with exact ADC bit depth and analog IF bandwidth.
@@ -491,16 +502,16 @@ Sample_Rate_Preset :: struct {
 }
 
 SAMPLE_RATE_PRESETS :: [10]Sample_Rate_Preset{
-	{'1',  2_000_000.0, 14, "1.536 MHz", "Lowest CPU / narrow HF & CB monitoring"},
-	{'2',  2_400_000.0, 14, "1.536 MHz", "Exact 100x24kHz / ultra-clean 14-bit"},
-	{'3',  3_000_000.0, 14, "1.536 MHz", "Exact 125x24kHz / 2.4 MHz span"},
-	{'4',  4_000_000.0, 14, "1.536 MHz", "Mid-wide 14-bit (~3.2 MHz span)"},
-	{'5',  4_800_000.0, 14, "1.536 MHz", "Exact 200x24kHz / 3.8 MHz span"},
-	{'6',  6_000_000.0, 14, "5.000 MHz", "Recommended max 14-bit (4.8 MHz span)"},
-	{'7',  7_200_000.0, 12, "6.000 MHz", "Wideband 12-bit (5.7 MHz span)"},
-	{'8',  8_000_000.0, 12, "6.000 MHz", "Wideband 12-bit (6.4 MHz span)"},
-	{'9',  9_000_000.0, 10, "7.000 MHz", "Ultra-wide 10-bit (7.2 MHz span)"},
-	{'0', 10_000_000.0,  8, "8.000 MHz", "Max 8-bit wideband (8.0 MHz span)"},
+	{'1',  2_000_000.0, 14, "1.536 MHz", "Lowest CPU / narrow HF & CB monitoring (1.54 MHz flat)"},
+	{'2',  2_400_000.0, 14, "1.536 MHz", "Exact 100x24kHz / ultra-clean 14-bit (1.54 MHz flat)"},
+	{'3',  3_000_000.0, 14, "1.536 MHz", "Exact 125x24kHz / oversampled 14-bit (1.54 MHz flat)"},
+	{'4',  4_000_000.0, 14, "1.536 MHz", "High-oversample 14-bit / ultra-clean IF (1.54 MHz flat)"},
+	{'5',  4_800_000.0, 14, "1.536 MHz", "Exact 200x24kHz / max-oversample 14-bit (1.54 MHz flat)"},
+	{'6',  6_000_000.0, 14, "5.000 MHz", "Recommended max 14-bit wideband (4.80 MHz flat)"},
+	{'7',  7_200_000.0, 12, "6.000 MHz", "Wideband 12-bit (5.76 MHz flat)"},
+	{'8',  8_000_000.0, 12, "6.000 MHz", "Wideband 12-bit (5.80 MHz flat inside 6 MHz IF)"},
+	{'9',  9_000_000.0, 10, "7.000 MHz", "Ultra-wide 10-bit (6.80 MHz flat inside 7 MHz IF)"},
+	{'0', 10_000_000.0,  8, "8.000 MHz", "Max 8-bit wideband (7.80 MHz flat inside 8 MHz IF)"},
 }
 
 // Quick bandwidth preset entry for the per-band centered Custom Filter menu.

@@ -23,16 +23,22 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
+SDR_MIN_FREQ_HZ    :: 50_000.0
+SDR_MAX_FREQ_HZ    :: 2_000_000_000.0
+VFO_MAX_EMPTY_HOPS :: 32
+
 // Immutable snapshot of the known receiver state captured at program startup (restored via 'R').
 Startup_Snapshot :: struct {
-	valid            : bool,
-	cfg              : App_Config,
-	center_freq_hz   : f64,
-	tuned_freq_hz    : f64,
-	clarifier_hz     : f64,
-	manual_tune_lock : bool,
-	active_demod     : Demod_Mode,
-	tile_locked      : bool,
+	valid             : bool,
+	cfg               : App_Config,
+	center_freq_hz    : f64,
+	tuned_freq_hz     : f64,
+	clarifier_hz      : f64,
+	manual_tune_lock  : bool,
+	active_demod      : Demod_Mode,
+	tile_locked       : bool,
+	vfo_free_tune     : bool,
+	auto_gain_managed : bool,
 }
 
 // Top-level shared application state synchronized between UI loop and background real-time DSP worker.
@@ -85,15 +91,26 @@ App_State :: struct {
 	manual_tune_lock : bool, // True when user tuned manually (CB ch, freq, < >, clarifier) so auto-tracker won't pull it away
 	active_demod     : Demod_Mode,
 	tile_locked      : bool,
+	vfo_free_tune    : bool, // Continuous ICOM IC-R9500-style VFO mode (entered via 'g <freq>'): auto-retunes SDRplay to adjacent spectrum windows
 	tile_index       : int,
 	tile_total       : int,
 	tile_start_ms    : i64,
 	seek_dir         : int,  // -1 = backward peak-lock seek, 0 = idle, +1 = forward peak-lock seek
-	seek_tiles_left  : int,  // Remaining wideband tiles to check before stopping multi-tile seek
-	seek_wait_ms     : i64,  // Earliest Unix ms to analyze freshly hopped tile during seek
-	seek_skip_cur    : bool, // Whether to skip current lobe on active tile
-	need_reset       : bool,
-	status_msg       : string,
+	seek_tiles_left  : int,  // Remaining wideband tiles / VFO hops to check before stopping seek
+	seek_wait_ms     : i64,  // Earliest Unix ms to analyze freshly hopped tile/window during seek
+	seek_skip_cur    : bool, // Whether to skip current lobe on active tile/window
+	seek_origin_hz   : f64,  // Tuned frequency where current seek started (enforces strict monotonic VFO seek)
+	seek_start_hz    : f64,  // Resume frequency inside newly hopped VFO window
+	retune_settle_ms      : i64,  // Post-hardware-retune PLL/USB settle deadline (ms) before flushing stale IQ/PSD
+	wb_ring_clear         : bool, // Requests DSP worker to flush rolling wideband IQ ring after synchronous retune
+	auto_gain_managed     : bool, // True when --auto-gain or 'c' is active (auto-recalibrates fixed gain on band jumps)
+	need_auto_gain_recal  : bool, // Signals UI loop to run fast non-blocking auto-gain calibration for new band
+	last_cal_center_hz    : f64,  // LO center frequency where fixed gain was last auto-calibrated
+	last_cal_fm_notch     : bool, // Hardware FM-notch state when fixed gain was last auto-calibrated
+	iq_cal_post_reset_done: bool, // Ensures 1-time spectrum flush right after first I/Q mirror equalizer convergence
+	rds_anchor_freq_hz    : f64,  // Frequency where current RDS decode session started (clears stale RDS >= 45 kHz away!)
+	need_reset            : bool,
+	status_msg            : string,
 }
 
 // Prints complete command-line usage instructions and options to stdout.
@@ -579,7 +596,7 @@ choose_baseband_plan :: proc(cfg: ^App_Config) -> (fs_work: f64, decim: int, cen
 	if span <= 0.40 * fs_adc && fs_adc >= 3_500_000.0 {
 		return fs_adc / 2.0, 2, 0.5 * (cfg.start_freq_hz + cfg.stop_freq_hz), 1
 	}
-	if span <= usable_span {
+	if span <= usable_span + 1.0 {
 		return fs_adc, 1, 0.5 * (cfg.start_freq_hz + cfg.stop_freq_hz), 1
 	}
 	// Multi-hop scanning across arbitrary wideband spans using usable tiles for current fs_adc
@@ -651,6 +668,7 @@ app_configure_baseband :: proc(app: ^App_State) {
 	ddc_reconfigure_rate(&app.ddc, fs_work, 65536)
 	zoom_reset(&app.zoom)
 	demod_reset(&app.demod)
+	app.rds_anchor_freq_hz = app.tuned_freq_hz
 	demod_trigger_tune_fade(&app.demod)
 	audio_nr_reset(&app.audio_nr)
 	audio_nr_reset(&app.audio_nr_r)
@@ -675,12 +693,211 @@ app_configure_baseband :: proc(app: ^App_State) {
 	app_sync_custom_filter(app)
 }
 
-// Tune audio & zoom DDC directly to any target frequency (works in BOTH CB and Wideband Scan!).
+// Overlap / hysteresis edge margin for continuous VFO adjacent-window shifts (~5% of usable span, 50..250 kHz).
+vfo_edge_margin_hz :: proc(usable_span: f64) -> f64 {
+	return math.clamp(0.05 * usable_span, 50_000.0, 250_000.0)
+}
+
+// Computes a full usable-span VFO window around target_hz with a slight positive LO offset
+// so target_hz sits cleanly clear of the Zero-IF DC blocker notch at center_freq_hz.
+vfo_compute_centered_window :: proc(target_hz, sample_rate_hz: f64) -> (lo_hz, hi_hz, center_hz: f64) {
+	fs_adc := math.clamp(sample_rate_hz, SDR_MIN_RATE_HZ, SDR_MAX_RATE_HZ)
+	usable := sdr_usable_span_for_rate(fs_adc)
+	t := math.clamp(target_hz, SDR_MIN_FREQ_HZ, SDR_MAX_FREQ_HZ)
+	dc_off := min(120_000.0, 0.05 * usable)
+	lo := t - 0.5 * usable + dc_off
+	hi := lo + usable
+	if lo < SDR_MIN_FREQ_HZ {
+		lo = SDR_MIN_FREQ_HZ
+		hi = min(SDR_MAX_FREQ_HZ, lo + usable)
+	} else if hi > SDR_MAX_FREQ_HZ {
+		hi = SDR_MAX_FREQ_HZ
+		lo = max(SDR_MIN_FREQ_HZ, hi - usable)
+	}
+	return lo, hi, 0.5 * (lo + hi)
+}
+
+// Computes the exact contiguous next adjacent higher (dir >= 0) or lower (dir < 0) SDR spectrum window
+// matching the active sample rate's usable span, anchored strictly at edge_hz (cur_hi for UP -> [cur_hi..cur_hi+usable],
+// cur_lo for DOWN -> [cur_lo-usable..cur_lo]) so consecutive pages follow a strict monotonic sequence with zero jump-back!
+vfo_compute_adjacent_window :: proc(edge_hz: f64, dir: int, sample_rate_hz: f64) -> (lo_hz, hi_hz, center_hz: f64) {
+	fs_adc := math.clamp(sample_rate_hz, SDR_MIN_RATE_HZ, SDR_MAX_RATE_HZ)
+	usable := sdr_usable_span_for_rate(fs_adc)
+	e := math.clamp(edge_hz, SDR_MIN_FREQ_HZ, SDR_MAX_FREQ_HZ)
+	lo, hi: f64
+	if dir >= 0 {
+		lo = e
+		hi = lo + usable
+	} else {
+		hi = e
+		lo = hi - usable
+	}
+	if lo < SDR_MIN_FREQ_HZ {
+		lo = SDR_MIN_FREQ_HZ
+		hi = min(SDR_MAX_FREQ_HZ, lo + usable)
+	} else if hi > SDR_MAX_FREQ_HZ {
+		hi = SDR_MAX_FREQ_HZ
+		lo = max(SDR_MIN_FREQ_HZ, hi - usable)
+	}
+	return lo, hi, 0.5 * (lo + hi)
+}
+
+// Schedules fast automatic fixed-gain recalibration when moving across bands (e.g. 27 MHz <-> FM <-> Airband <-> HF)
+// so the RSP never hard-clips into IMD ghosts on loud FM towers or goes deaf on quieter VHF/HF bands!
+app_maybe_schedule_auto_gain :: proc(app: ^App_State) {
+	if !app.auto_gain_managed || app.cfg.use_simulator || app.iq_replay.active || !app.sdr_dev.streaming {
+		return
+	}
+	if app.cfg.gain_policy != .Fixed_Locked {
+		return
+	}
+	cur_notch := app.sdr_dev.fm_notch_active
+	notch_flipped := (cur_notch != app.last_cal_fm_notch)
+	big_jump := (app.last_cal_center_hz <= 0.0) ||
+	            (math.abs(app.center_freq_hz - app.last_cal_center_hz) > 12_000_000.0) ||
+	            (app.center_freq_hz > app.last_cal_center_hz * 1.35) ||
+	            (app.center_freq_hz < app.last_cal_center_hz * 0.74)
+	if notch_flipped || big_jump {
+		app.need_auto_gain_recal = true
+	}
+}
+
+// Applies a continuous-VFO SDR window [lo_hz..hi_hz] centered at center_hz synchronously under app.mutex.
+// Keeps clean flat working baseband (tiles=1), retunes SDRplay/simulator immediately, resets blanker &
+// widely-linear I/Q mirror canceller, and schedules post-PLL settle flush & band auto-gain if needed.
+app_apply_vfo_window :: proc(app: ^App_State, lo_hz, hi_hz, center_hz: f64) {
+	app.cfg.mode            = .Wideband_Scan
+	app.cfg.active_band_idx = CUSTOM_FILTER_BAND_SLOTS - 1
+	app.cfg.start_freq_hz   = lo_hz
+	app.cfg.stop_freq_hz    = hi_hz
+
+	span := max(1000.0, hi_hz - lo_hz)
+	exp_fs, exp_decim, _, _ := choose_baseband_plan(&app.cfg)
+	need_reconfig := (app.base_decim != exp_decim) || (math.abs(app.fs_work - exp_fs) > 1.0) || (app.tile_total != 1)
+
+	saved_tuned := app.tuned_freq_hz
+	if need_reconfig {
+		app_configure_baseband(app)
+		app.center_freq_hz = center_hz
+		app.tile_locked    = true
+		app.tuned_freq_hz  = saved_tuned
+		spectrum_reset_integration(&app.spec, app.fs_work, center_hz)
+	} else {
+		app.center_freq_hz = center_hz
+		app.tile_index     = 0
+		app.tile_total     = 1
+		app.tile_locked    = true
+		app.tile_start_ms  = now_unix_ms()
+		app_sync_dbm_offset(app)
+		spectrum_reset_integration(&app.spec, app.fs_work, center_hz)
+		zoom_reset(&app.zoom)
+		audio_nr_reset(&app.audio_nr)
+		audio_nr_reset(&app.audio_nr_r)
+	}
+
+	eff_rx := app.tuned_freq_hz + app.clarifier_hz
+	if eff_rx >= lo_hz && eff_rx <= hi_hz {
+		off := eff_rx - app.center_freq_hz
+		ddc_set_offset(&app.ddc, off)
+		demod_set_wbfm_params(&app.demod, app.fs_work, off)
+	}
+	app_sync_custom_filter(app)
+
+	impulse_blanker_reset(&app.blanker)
+	iq_balance_reset(&app.iq_bal)
+	app.iq_cal_post_reset_done = false
+	morse_decoder_reset(&app.morse)
+	tracker_clear(&app.tracker)
+	app.wb_ring_clear = true
+	app.need_reset    = false
+
+	if app.cfg.use_simulator && !app.iq_replay.active {
+		sim_destroy(&app.sim)
+		app.sim = sim_init(app.fs_work, app.center_freq_hz, app.cfg.mode, app.cfg.start_freq_hz, app.cfg.stop_freq_hz)
+		app.retune_settle_ms = 0
+	} else if !app.cfg.use_simulator && !app.iq_replay.active && app.sdr_dev.streaming {
+		_ = sdr_input_retune(&app.sdr_dev, app.center_freq_hz, span)
+		app.retune_settle_ms = now_unix_ms() + 120
+		app_maybe_schedule_auto_gain(app)
+	}
+}
+
+// Ensures tuned_freq_hz sits cleanly inside the active VFO window (clamping to the nearest edge,
+// never jumping across half a page to center when cancelling or finishing a multi-hop seek!).
+app_vfo_snap_tuned_in_window :: proc(app: ^App_State) {
+	if app.tuned_freq_hz >= app.cfg.start_freq_hz && app.tuned_freq_hz <= app.cfg.stop_freq_hz {
+		return
+	}
+	safe_hz := math.clamp(app.tuned_freq_hz, app.cfg.start_freq_hz, app.cfg.stop_freq_hz)
+	app.tuned_freq_hz = safe_hz
+	app.clarifier_hz  = 0.0
+	if app.cfg.demod_mode == .Auto {
+		app.active_demod = default_demod_for_freq(safe_hz)
+	}
+	off := app.tuned_freq_hz - app.center_freq_hz
+	ddc_set_offset(&app.ddc, off)
+	demod_set_wbfm_params(&app.demod, app.fs_work, off)
+	zoom_reset(&app.zoom)
+	demod_reset(&app.demod)
+	app.rds_anchor_freq_hz = app.tuned_freq_hz
+	demod_trigger_tune_fade(&app.demod)
+	audio_output_trigger_micro_fade(&app.audio_out)
+}
+
+// Enters continuous ICOM IC-R9500-style VFO mode at freq_hz (triggered by 'g <freq>').
+// Frames the full active SDR sample rate's usable spectrum span so </> and Shift+</> tune seamlessly across adjacent windows.
+app_enter_vfo_frequency :: proc(app: ^App_State, freq_hz: f64) {
+	target := math.clamp(freq_hz, SDR_MIN_FREQ_HZ, SDR_MAX_FREQ_HZ)
+	if app.iq_replay.active {
+		app.vfo_free_tune = false
+		app_tune_to_frequency(app, target, true)
+		return
+	}
+
+	usable := sdr_usable_span_for_rate(app.cfg.sample_rate_hz)
+	edge_guard := max(150_000.0, vfo_edge_margin_hz(usable))
+	dc_guard := 100_000.0 if is_inside_pt_fm_band(target) else 20_000.0
+	exp_fs, exp_decim, _, _ := choose_baseband_plan(&app.cfg)
+	already_vfo_win := app.vfo_free_tune &&
+	                   app.cfg.mode == .Wideband_Scan &&
+	                   app.tile_total == 1 &&
+	                   app.base_decim == exp_decim &&
+	                   math.abs(app.fs_work - exp_fs) <= 1.0 &&
+	                   math.abs((app.cfg.stop_freq_hz - app.cfg.start_freq_hz) - usable) <= 2000.0 &&
+	                   target >= app.cfg.start_freq_hz + edge_guard &&
+	                   target <= app.cfg.stop_freq_hz - edge_guard &&
+	                   math.abs(target - app.center_freq_hz) >= dc_guard &&
+	                   math.abs(target - app.center_freq_hz) <= 0.44 * app.fs_work
+
+	app.vfo_free_tune = true
+	if already_vfo_win {
+		app_tune_to_frequency(app, target, true)
+		return
+	}
+
+	app.tuned_freq_hz    = target
+	app.clarifier_hz     = 0.0
+	app.manual_tune_lock = true
+	app.active_mem_slot  = 0
+	app.seek_dir         = 0
+	if app.cfg.demod_mode == .Auto {
+		app.active_demod = default_demod_for_freq(target)
+	}
+	lo, hi, center := vfo_compute_centered_window(target, app.cfg.sample_rate_hz)
+	app_apply_vfo_window(app, lo, hi, center)
+
+	demod_reset(&app.demod)
+	app.rds_anchor_freq_hz = app.tuned_freq_hz
+	demod_trigger_tune_fade(&app.demod)
+	audio_output_trigger_micro_fade(&app.audio_out)
+}
+
+// Tune audio & zoom DDC directly to any target frequency (works in CB, Bounded Scan, AND Continuous VFO!).
 // Automatically retunes SDR hardware if target lies outside the current baseband capture span,
 // and applies a soft anti-pop micro fade-out / fade-in (~18 ms) to eliminate clicks and booms.
 app_tune_to_frequency :: proc(app: ^App_State, freq_hz: f64, manual_lock: bool) {
 	prev_freq := app.tuned_freq_hz
-	app.tuned_freq_hz = math.clamp(freq_hz, 50_000.0, 2_000_000_000.0)
+	app.tuned_freq_hz = math.clamp(freq_hz, SDR_MIN_FREQ_HZ, SDR_MAX_FREQ_HZ)
 	app.clarifier_hz = 0.0
 	app.manual_tune_lock = manual_lock
 	app.active_mem_slot = 0
@@ -691,12 +908,28 @@ app_tune_to_frequency :: proc(app: ^App_State, freq_hz: f64, manual_lock: bool) 
 	// If target frequency is outside current baseband view, shift LO & scan span cleanly!
 	half_clean := 0.44 * app.fs_work
 	lo_changed := false
-	if math.abs(app.tuned_freq_hz - app.center_freq_hz) > half_clean {
+	if app.vfo_free_tune && !app.iq_replay.active {
+		if app.tuned_freq_hz > app.cfg.stop_freq_hz ||
+		   app.tuned_freq_hz < app.cfg.start_freq_hz ||
+		   math.abs(app.tuned_freq_hz - app.center_freq_hz) > half_clean {
+			lo_changed = true
+			usable := sdr_usable_span_for_rate(app.cfg.sample_rate_hz)
+			new_lo, new_hi, new_c: f64
+			if app.tuned_freq_hz > app.cfg.stop_freq_hz && (app.tuned_freq_hz - app.cfg.stop_freq_hz) <= usable {
+				new_lo, new_hi, new_c = vfo_compute_adjacent_window(app.cfg.stop_freq_hz, +1, app.cfg.sample_rate_hz)
+			} else if app.tuned_freq_hz < app.cfg.start_freq_hz && (app.cfg.start_freq_hz - app.tuned_freq_hz) <= usable {
+				new_lo, new_hi, new_c = vfo_compute_adjacent_window(app.cfg.start_freq_hz, -1, app.cfg.sample_rate_hz)
+			} else {
+				new_lo, new_hi, new_c = vfo_compute_centered_window(app.tuned_freq_hz, app.cfg.sample_rate_hz)
+			}
+			app_apply_vfo_window(app, new_lo, new_hi, new_c)
+		}
+	} else if math.abs(app.tuned_freq_hz - app.center_freq_hz) > half_clean {
 		lo_changed = true
 		if app.cfg.mode == .CB_Portugal && (app.tuned_freq_hz < CB_PORTUGAL_START_HZ - 5000.0 || app.tuned_freq_hz > CB_PORTUGAL_STOP_HZ + 5000.0) {
 			// User manually tuned outside CB while in CB mode -> seamlessly switch to Wideband Scan around target!
 			app.cfg.mode = .Wideband_Scan
-			app.cfg.start_freq_hz = max(50_000.0, app.tuned_freq_hz - 240_000.0)
+			app.cfg.start_freq_hz = max(SDR_MIN_FREQ_HZ, app.tuned_freq_hz - 240_000.0)
 			app.cfg.stop_freq_hz  = app.tuned_freq_hz + 240_000.0
 			app.need_reset = true
 		} else if app.tuned_freq_hz < app.cfg.start_freq_hz || app.tuned_freq_hz > app.cfg.stop_freq_hz {
@@ -707,18 +940,30 @@ app_tune_to_frequency :: proc(app: ^App_State, freq_hz: f64, manual_lock: bool) 
 				app.cfg.start_freq_hz = CB_PORTUGAL_START_HZ
 				app.cfg.stop_freq_hz  = CB_PORTUGAL_STOP_HZ
 			} else {
-				app.cfg.start_freq_hz = max(50_000.0, app.tuned_freq_hz - 0.5 * cur_span)
+				app.cfg.start_freq_hz = max(SDR_MIN_FREQ_HZ, app.tuned_freq_hz - 0.5 * cur_span)
 				app.cfg.stop_freq_hz  = app.tuned_freq_hz + 0.5 * cur_span
 			}
 			app.need_reset = true
 		} else {
-			// Inside multi-hop scan range -> jump hardware tile directly to target & lock tile!
+			// Inside multi-hop scan range -> jump hardware tile directly to target, sync tile_index & lock tile!
+			usable := sdr_usable_span_for_rate(app.cfg.sample_rate_hz)
 			app.center_freq_hz = app.tuned_freq_hz
+			if app.tile_total > 1 {
+				app.tile_index = math.clamp(int(math.floor((app.tuned_freq_hz - app.cfg.start_freq_hz) / usable)), 0, app.tile_total - 1)
+			}
 			app.tile_locked = true
 			spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 			if !app.cfg.use_simulator && app.sdr_dev.streaming {
 				_ = sdr_input_retune(&app.sdr_dev, app.center_freq_hz, app.cfg.stop_freq_hz - app.cfg.start_freq_hz)
+				app.retune_settle_ms = now_unix_ms() + 120
 			}
+		}
+	}
+
+	hop_hz := math.abs(app.tuned_freq_hz - prev_freq)
+	if app.cfg.demod_mode == .Auto && manual_lock {
+		if lo_changed || hop_hz > 3000.0 || default_demod_for_freq(app.tuned_freq_hz) != default_demod_for_freq(prev_freq) {
+			app.active_demod = default_demod_for_freq(app.tuned_freq_hz)
 		}
 	}
 
@@ -728,11 +973,12 @@ app_tune_to_frequency :: proc(app: ^App_State, freq_hz: f64, manual_lock: bool) 
 	zoom_reset(&app.zoom)
 
 	// Trigger smooth anti-pop micro fade-out -> flush -> fade-in (~18 ms total)!
-	hop_hz := math.abs(app.tuned_freq_hz - prev_freq)
 	if lo_changed || hop_hz > 50_000.0 {
 		demod_reset(&app.demod)
-	} else if hop_hz >= 25_000.0 {
+		app.rds_anchor_freq_hz = app.tuned_freq_hz
+	} else if hop_hz >= 25_000.0 || math.abs(app.tuned_freq_hz - app.rds_anchor_freq_hz) >= 45_000.0 {
 		fm_stereo_rds_reset(&app.demod.fm_mpx)
+		app.rds_anchor_freq_hz = app.tuned_freq_hz
 	}
 	demod_trigger_tune_fade(&app.demod)
 	audio_output_trigger_micro_fade(&app.audio_out)
@@ -742,6 +988,7 @@ app_tune_to_frequency :: proc(app: ^App_State, freq_hz: f64, manual_lock: bool) 
 app_tune_cb_channel :: proc(app: ^App_State, channel: int) {
 	ch := math.clamp(channel, 1, CB_NUM_CHANNELS)
 	if info, ok := cb_portugal_channel_info(ch); ok {
+		app.vfo_free_tune = false
 		app_tune_to_frequency(app, info.freq_hz, true)
 		app.status_msg = fmt.tprintf("Tuned Portugal CB CH%02d (%.3f MHz - %s)", info.number, info.freq_hz / 1e6, info.tag)
 	}
@@ -805,6 +1052,7 @@ app_apply_band_preset :: proc(app: ^App_State, preset: Band_Preset, band_idx: in
 	app.manual_tune_lock    = true
 	app.active_mem_slot     = 0
 	app.seek_dir            = 0
+	app.vfo_free_tune       = false
 	usable_span             := sdr_usable_span_for_rate(app.cfg.sample_rate_hz)
 	app.tile_locked         = (preset.stop_hz - preset.start_hz) > usable_span
 	app.need_reset          = true
@@ -822,14 +1070,16 @@ app_apply_band_preset :: proc(app: ^App_State, preset: Band_Preset, band_idx: in
 // Captures the exact known startup receiver state so pressing 'R' can restore it cleanly at any time.
 app_capture_startup_snapshot :: proc(app: ^App_State) {
 	app.startup_snap = Startup_Snapshot{
-		valid            = true,
-		cfg              = app.cfg,
-		center_freq_hz   = app.center_freq_hz,
-		tuned_freq_hz    = app.tuned_freq_hz,
-		clarifier_hz     = app.clarifier_hz,
-		manual_tune_lock = app.manual_tune_lock,
-		active_demod     = app.active_demod,
-		tile_locked      = app.tile_locked,
+		valid             = true,
+		cfg               = app.cfg,
+		center_freq_hz    = app.center_freq_hz,
+		tuned_freq_hz     = app.tuned_freq_hz,
+		clarifier_hz      = app.clarifier_hz,
+		manual_tune_lock  = app.manual_tune_lock,
+		active_demod      = app.active_demod,
+		tile_locked       = app.tile_locked,
+		vfo_free_tune     = app.vfo_free_tune,
+		auto_gain_managed = app.auto_gain_managed,
 	}
 }
 
@@ -877,13 +1127,16 @@ app_reset_to_startup_state :: proc(app: ^App_State) {
 	app.cfg.log_file_path    = keep_log
 	app.cfg.memories_file_path = keep_memp
 
-	app.tuned_freq_hz    = app.startup_snap.tuned_freq_hz
-	app.clarifier_hz     = app.startup_snap.clarifier_hz
-	app.manual_tune_lock = app.startup_snap.manual_tune_lock
-	app.active_demod     = app.startup_snap.active_demod
-	app.tile_locked      = app.startup_snap.tile_locked
-	app.active_mem_slot  = 0
-	app.seek_dir         = 0
+	app.tuned_freq_hz     = app.startup_snap.tuned_freq_hz
+	app.clarifier_hz      = app.startup_snap.clarifier_hz
+	app.manual_tune_lock  = app.startup_snap.manual_tune_lock
+	app.active_demod      = app.startup_snap.active_demod
+	app.tile_locked       = app.startup_snap.tile_locked
+	app.vfo_free_tune     = app.startup_snap.vfo_free_tune
+	app.auto_gain_managed = app.startup_snap.auto_gain_managed
+	app.active_mem_slot   = 0
+	app.seek_dir          = 0
+	app.retune_settle_ms  = 0
 
 	app_sync_hardware_to_cfg(app)
 	audio_final_bpf_set(&app.audio_bpf, app.cfg.audio_bpf_enabled, app.cfg.audio_bpf_start_hz, app.cfg.audio_bpf_end_hz)
@@ -950,6 +1203,8 @@ app_recall_memory_slot :: proc(app: ^App_State, slot: int) -> (bool, string) {
 	}
 
 	app.seek_dir             = 0
+	app.vfo_free_tune        = false
+	app.retune_settle_ms     = 0
 	app.cfg.mode             = e.mode
 	app.cfg.active_band_idx  = math.clamp(e.band_idx, 0, CUSTOM_FILTER_BAND_SLOTS - 1)
 	app.cfg.start_freq_hz    = e.start_freq_hz
@@ -1004,8 +1259,15 @@ app_recall_memory_slot :: proc(app: ^App_State, slot: int) -> (bool, string) {
 }
 
 // Hops hardware/simulator LO to tile_idx during multi-tile peak-lock frequency seeking.
-app_hop_seek_tile :: proc(app: ^App_State, next_tile: int, now_ms: i64) {
+// Tracks monotonic tile entry bounds (seek_start_hz) and keeps tuned_freq_hz strictly inside the new tile
+// so overlapping multi-tile bands (e.g. FM 87.5-108 MHz) NEVER jump backwards when seeking DOWN or UP!
+app_hop_seek_tile :: proc(app: ^App_State, next_tile: int, dir: int, now_ms: i64) {
 	usable_span := sdr_usable_span_for_rate(app.cfg.sample_rate_hz)
+	half_clean := 0.45 * app.fs_work
+	prev_lo := math.max(app.cfg.start_freq_hz, app.center_freq_hz - half_clean)
+	prev_hi := math.min(app.cfg.stop_freq_hz,  app.center_freq_hz + half_clean)
+	wrapped := (next_tile < 0) || (next_tile >= app.tile_total)
+
 	app.tile_index = (next_tile + app.tile_total) % max(1, app.tile_total)
 	app.tile_start_ms = now_ms
 	new_c := app.cfg.start_freq_hz + (f64(app.tile_index) + 0.5) * usable_span
@@ -1015,17 +1277,95 @@ app_hop_seek_tile :: proc(app: ^App_State, next_tile: int, now_ms: i64) {
 	}
 	app.center_freq_hz = new_c
 	app.tile_locked = true
+	app.wb_ring_clear = true
+
+	new_lo := math.max(app.cfg.start_freq_hz, new_c - half_clean)
+	new_hi := math.min(app.cfg.stop_freq_hz,  new_c + half_clean)
+	eff_d := app.cfg.demod_mode if app.cfg.demod_mode != .Auto else default_demod_for_freq(new_c)
+	skip_guard := 135_000.0 if (eff_d == .WBFM || eff_d == .WBFM_Stereo) else 6_000.0
+	if wrapped {
+		app.seek_start_hz  = new_lo if dir > 0 else new_hi
+		app.seek_origin_hz = (new_lo - 1000.0) if dir > 0 else (new_hi + 1000.0)
+	} else if dir > 0 {
+		app.seek_start_hz = math.clamp(max(new_lo, max(prev_hi, app.seek_origin_hz + skip_guard)), new_lo, new_hi)
+	} else {
+		app.seek_start_hz = math.clamp(min(new_hi, min(prev_lo, app.seek_origin_hz - skip_guard)), new_lo, new_hi)
+	}
+	app.seek_skip_cur = false
+	app.tuned_freq_hz = app.seek_start_hz
+	app.clarifier_hz  = 0.0
+	app.rds_anchor_freq_hz = app.tuned_freq_hz
+	off := app.tuned_freq_hz - new_c
+	ddc_set_offset(&app.ddc, off)
+	demod_set_wbfm_params(&app.demod, app.fs_work, off)
+
+	impulse_blanker_reset(&app.blanker)
+	iq_balance_reset(&app.iq_bal)
+	app.iq_cal_post_reset_done = false
 	spectrum_reset_integration(&app.spec, app.fs_work, new_c)
 	if !app.cfg.use_simulator && !app.iq_replay.active && app.sdr_dev.streaming {
 		_ = sdr_input_retune(&app.sdr_dev, new_c, app.cfg.stop_freq_hz - app.cfg.start_freq_hz)
+		app.retune_settle_ms = now_ms + 120
+		app_maybe_schedule_auto_gain(app)
 	}
 	demod_trigger_tune_fade(&app.demod)
 	audio_output_trigger_micro_fade(&app.audio_out)
 }
 
+// Hops SDRplay/simulator LO to the exact contiguous next adjacent higher (dir > 0) or lower (dir < 0)
+// usable SDR window during continuous-VFO peak-lock seek. Immediately advances tuned_freq_hz monotonically
+// into the new window so pressing Arrow Left/Right or Esc mid-hop NEVER jumps backwards!
+app_hop_vfo_seek_window :: proc(app: ^App_State, dir: int, now_ms: i64) -> bool {
+	cur_lo := app.cfg.start_freq_hz
+	cur_hi := app.cfg.stop_freq_hz
+	if dir > 0 && cur_hi >= SDR_MAX_FREQ_HZ - 1000.0 {
+		return false
+	}
+	if dir < 0 && cur_lo <= SDR_MIN_FREQ_HZ + 1000.0 {
+		return false
+	}
+	edge := cur_hi if dir > 0 else cur_lo
+	new_lo, new_hi, new_c := vfo_compute_adjacent_window(edge, dir, app.cfg.sample_rate_hz)
+	if math.abs(new_c - app.center_freq_hz) < 1000.0 {
+		return false
+	}
+
+	eff_d := app.cfg.demod_mode if app.cfg.demod_mode != .Auto else default_demod_for_freq(edge)
+	skip_guard := 135_000.0 if (eff_d == .WBFM || eff_d == .WBFM_Stereo) else 6_000.0
+	if dir > 0 {
+		app.seek_start_hz = math.clamp(max(new_lo, app.seek_origin_hz + skip_guard), new_lo, new_hi)
+	} else {
+		app.seek_start_hz = math.clamp(min(new_hi, app.seek_origin_hz - skip_guard), new_lo, new_hi)
+	}
+	app.seek_skip_cur = false
+	app.tuned_freq_hz = app.seek_start_hz
+	app.clarifier_hz  = 0.0
+	if app.cfg.demod_mode == .Auto {
+		app.active_demod = default_demod_for_freq(app.tuned_freq_hz)
+	}
+	app.rds_anchor_freq_hz = app.tuned_freq_hz
+
+	app_apply_vfo_window(app, new_lo, new_hi, new_c)
+	app.tile_start_ms = now_ms
+	demod_reset(&app.demod)
+	demod_trigger_tune_fade(&app.demod)
+	audio_output_trigger_micro_fade(&app.audio_out)
+	return true
+}
+
 // Starts a forward (+1) or backward (-1) peak-lock frequency seek that finds the next signal,
 // climbs to its exact strongest peak point, tunes cleanly with micro-fade, and stops there.
+// In continuous VFO mode (entered via 'g <freq>'), reaching the window edge seamlessly retunes
+// the SDRplay hardware to the exact contiguous next adjacent higher/lower SDR spectrum window.
 app_start_frequency_seek :: proc(app: ^App_State, dir: int) {
+	// If a seek in the SAME direction is already actively settling a freshly hopped window/tile,
+	// let that monotonic hop finish instead of double-hopping or jumping out of sequence!
+	if app.seek_dir == dir && (app.retune_settle_ms > 0 || app.spec.total_frames < 8) {
+		return
+	}
+	if app.vfo_free_tune {
+		app_vfo_snap_tuned_in_window(app)
+	}
 	if app.spec.total_frames >= 2 {
 		spectrum_analyze(&app.spec)
 	}
@@ -1033,11 +1373,15 @@ app_start_frequency_seek :: proc(app: ^App_State, dir: int) {
 	lo_hz := CB_PORTUGAL_START_HZ if app.cfg.mode == .CB_Portugal else math.max(app.cfg.start_freq_hz, app.center_freq_hz - half_clean)
 	hi_hz := CB_PORTUGAL_STOP_HZ  if app.cfg.mode == .CB_Portugal else math.min(app.cfg.stop_freq_hz, app.center_freq_hz + half_clean)
 	arrow := ">>" if dir > 0 else "<<"
+	seek_demod := app.active_demod
+	if app.cfg.demod_mode == .Auto && seek_demod == .Auto {
+		seek_demod = default_demod_for_freq(app.tuned_freq_hz)
+	}
 
-	// 1. Search remaining portion of current baseband tile first
+	// 1. Search remaining portion of current baseband window/tile first
 	found, pk_hz, pk_dbm, pk_snr, pk_z := spectrum_seek_peak_in_span(
 		&app.spec, app.tuned_freq_hz, dir, lo_hz, hi_hz,
-		app.active_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, true,
+		seek_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, true,
 	)
 	if found {
 		app_tune_to_frequency(app, pk_hz, true)
@@ -1052,11 +1396,32 @@ app_start_frequency_seek :: proc(app: ^App_State, dir: int) {
 		return
 	}
 
-	// 2. If single-tile span, wrap around once from opposite edge
+	// 2. Continuous VFO mode ('g <freq>'): advance SDRplay hardware to the exact contiguous adjacent higher/lower window!
+	if app.vfo_free_tune && !app.iq_replay.active {
+		now_ms := now_unix_ms()
+		app.seek_origin_hz = app.tuned_freq_hz
+		if app_hop_vfo_seek_window(app, dir, now_ms) {
+			app.seek_dir        = dir
+			app.seek_tiles_left = VFO_MAX_EMPTY_HOPS
+			wait_ms: i64        = 620 if (!app.cfg.use_simulator && app.sdr_dev.streaming) else 350
+			app.seek_wait_ms    = now_ms + wait_ms
+			app.status_msg = fmt.tprintf(
+				"VFO Seek %s retuned SDR -> %.3f..%.3f MHz (%.2f MSPS)... [Esc to cancel]",
+				arrow, app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6, app.cfg.sample_rate_hz / 1e6,
+			)
+		} else {
+			app.seek_dir = 0
+			lim_hz := SDR_MAX_FREQ_HZ if dir > 0 else SDR_MIN_FREQ_HZ
+			app.status_msg = fmt.tprintf("VFO Seek %s: reached SDR hardware limit (%.3f MHz)", arrow, lim_hz / 1e6)
+		}
+		return
+	}
+
+	// 3. If bounded single-tile span, wrap around once from opposite edge
 	if app.tile_total <= 1 {
 		found2, pk2, dbm2, snr2, z2 := spectrum_seek_peak_in_span(
 			&app.spec, lo_hz if dir > 0 else hi_hz, dir, lo_hz, hi_hz,
-			app.active_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, false,
+			seek_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, false,
 		)
 		if found2 {
 			app_tune_to_frequency(app, pk2, true)
@@ -1070,13 +1435,13 @@ app_start_frequency_seek :: proc(app: ^App_State, dir: int) {
 		return
 	}
 
-	// 3. Multi-tile wideband span (e.g. FM 87.5-108 MHz): hop to next tile and continue asynchronously!
+	// 4. Multi-tile bounded wideband span (e.g. FM 87.5-108 MHz): hop to next tile monotonically!
 	now_ms := now_unix_ms()
-	app_hop_seek_tile(app, app.tile_index + dir, now_ms)
+	app.seek_origin_hz = app.tuned_freq_hz
+	app_hop_seek_tile(app, app.tile_index + dir, dir, now_ms)
 	app.seek_dir        = dir
 	app.seek_tiles_left = app.tile_total
-	app.seek_wait_ms    = now_ms + 600
-	app.seek_skip_cur   = false
+	app.seek_wait_ms    = now_ms + 620
 	app.status_msg = fmt.tprintf(
 		"Seek %s scanning Tile %d/%d (%.2f MHz)... [Esc to cancel]",
 		arrow, app.tile_index + 1, app.tile_total, app.center_freq_hz / 1e6,
@@ -1136,6 +1501,7 @@ app_make_ui_context :: proc(app: ^App_State) -> UI_Context {
 		log_enabled     = app.logger.enabled,
 		log_entries     = app.logger.entry_count,
 		tile_locked     = app.tile_locked,
+		vfo_free_tune   = app.vfo_free_tune,
 		tile_index      = app.tile_index,
 		tile_total      = app.tile_total,
 		fm_notch_on     = fm_notch_on,
@@ -1199,24 +1565,37 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 	last_fast_ms := now_unix_ms()
 	last_scan_ms := now_unix_ms()
 	last_wf_ms   := now_unix_ms()
+	last_iqc_ms  := now_unix_ms()
 
 	for sync.atomic_load_explicit(&app.running, .Acquire) {
 		sync.mutex_lock(&app.mutex)
 
 		if app.need_reset {
 			app.need_reset = false
+			app.wb_ring_clear = false
 			wb_ring_head = 0
 			wb_ring_cnt = 0
 			span := app.cfg.stop_freq_hz - app.cfg.start_freq_hz
 			app_configure_baseband(app)
+			impulse_blanker_reset(&app.blanker)
+			iq_balance_reset(&app.iq_bal)
+			app.iq_cal_post_reset_done = false
 			morse_decoder_reset(&app.morse)
 			if app.cfg.use_simulator && !app.iq_replay.active {
 				sim_destroy(&app.sim)
 				app.sim = sim_init(app.fs_work, app.center_freq_hz, app.cfg.mode, app.cfg.start_freq_hz, app.cfg.stop_freq_hz)
+				app.retune_settle_ms = 0
 			} else if !app.cfg.use_simulator && !app.iq_replay.active && app.sdr_dev.streaming {
 				_ = sdr_input_retune(&app.sdr_dev, app.center_freq_hz, span)
+				app.retune_settle_ms = now_unix_ms() + 120
+				app_maybe_schedule_auto_gain(app)
 			}
 			tracker_clear(&app.tracker)
+		}
+		if app.wb_ring_clear {
+			app.wb_ring_clear = false
+			wb_ring_head = 0
+			wb_ring_cnt = 0
 		}
 
 		// Pull next chunk of complex128 baseband samples (IQ Replay File, Simulator, or Live SDRplay)
@@ -1255,7 +1634,12 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 			if sdr_input_check_overload_guard(&app.sdr_dev) {
 				app.cfg.if_gr_db = app.sdr_dev.if_gr_db
 				app.cfg.lna_state = app.sdr_dev.lna_state
+				impulse_blanker_reset(&app.blanker)
+				iq_balance_reset(&app.iq_bal)
+				app.iq_cal_post_reset_done = false
 				spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
+				zoom_reset(&app.zoom)
+				fm_stereo_rds_reset(&app.demod.fm_mpx)
 				app.status_msg = fmt.tprintf("ADC overload guard stepped to LNA=%d GR=%ddB (baseline reset)", app.cfg.lna_state, app.cfg.if_gr_db)
 			}
 
@@ -1268,7 +1652,6 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 				}
 				// Pre-FFT RF noise conditioning in complex128
 				dc_blocker_process_block(&app.dc_blocker, raw_iq[:got])
-				iq_balance_process_block(&app.iq_bal, raw_iq[:got])
 				app.blanker.enabled = app.cfg.impulse_blanker_on
 				impulse_blanker_process_block(&app.blanker, raw_iq[:got])
 
@@ -1282,11 +1665,27 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 					copy(work_iq[:got], raw_iq[:got])
 					work_n = got
 				}
+
+				// Apply 5-tap frequency-dependent widely-linear I/Q mirror canceller at exact fs_work!
+				// Cancels MSi001 analog Zero-IF mirror ghosts (e.g. 97.4 -> 99.64 MHz) across full 2..10 MSPS!
+				if work_n > 0 {
+					iq_balance_process_block(&app.iq_bal, work_iq[:work_n])
+				}
 			}
 		}
 
 		if work_n > 0 {
 			app_sync_dbm_offset(app)
+			// After live SDRplay LO retune, flush stale pre-PLL-lock USB samples once settle time elapses
+			// so phantom peaks from the previous window never contaminate PSD integration or Peak-Lock Seek!
+			if app.retune_settle_ms > 0 && now_unix_ms() >= app.retune_settle_ms {
+				app.retune_settle_ms = 0
+				wb_ring_head = 0
+				wb_ring_cnt = 0
+				impulse_blanker_reset(&app.blanker)
+				spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
+				zoom_reset(&app.zoom)
+			}
 			// Append working baseband IQ chunk into rolling wideband ring for 24-core parallel classification
 			for i in 0 ..< work_n {
 				wb_iq_ring[wb_ring_head] = work_iq[i]
@@ -1298,6 +1697,36 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 			app.spec.integration_s = app.cfg.integration_sec
 			app.zoom.integration_s = app.cfg.integration_sec
 			_ = spectrum_push_samples(&app.spec, work_iq[:work_n])
+
+			// 1b. Adapt 5-tap widely-linear Zero-IF I/Q mirror equalizer from coherent FFT frames on live hardware!
+			if !app.cfg.use_simulator && !app.iq_replay.active && app.iq_bal.enabled &&
+			   app.retune_settle_ms == 0 && app.spec.coh_count >= 16 {
+				now_iqc := now_unix_ms()
+				cadence_iqc: i64 = 90 if !app.iq_cal_post_reset_done else 450
+				if now_iqc - last_iqc_ms >= cadence_iqc {
+					last_iqc_ms = now_iqc
+					if app.spec.noise_floor[app.spec.fft_size / 2] <= 0.0 {
+						spectrum_analyze(&app.spec)
+					}
+					updated_iq := iq_balance_adapt_from_coh_frames(
+						&app.iq_bal, app.spec.coh_frames, app.spec.coh_count,
+						app.spec.noise_floor, app.spec.win.norm_tone,
+					)
+					if updated_iq {
+						// Clear pre-update coherent snapshots so the next adaptation only measures post-correction residuals!
+						app.spec.coh_count = 0
+						app.spec.coh_head  = 0
+					}
+					if !app.iq_cal_post_reset_done && app.iq_bal.update_count >= 2 {
+						// Flush the first ~180 ms of pre-cancellation mirror ghost history from Welch PSD once!
+						app.iq_cal_post_reset_done = true
+						wb_ring_head = 0
+						wb_ring_cnt = 0
+						spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
+						tracker_clear(&app.tracker)
+					}
+				}
+			}
 
 			// 2. Feed selected-channel DDC (fs_work -> 24 kS/s complex128) & Audio Demodulator
 			//    Uses effective RX frequency = tuned_freq_hz + clarifier_hz (smooth RIT fine tune!)
@@ -1316,13 +1745,18 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 				// Choose effective demodulator:
 				//   - If user chose explicit demod (AM/FM/WBFM/USB/LSB/CW/Sync-AM), obey strictly!
 				//   - In AUTO mode: only follow selected track's classification if it matches the
-				//     currently tuned frequency (within +/-3 kHz); otherwise use smart band default
-				//     so manual CB / Airband / FM tuning ALWAYS gets the right voice demodulator!
+				//     currently tuned frequency (within +/-3 kHz), and NEVER auto-select WBFM Broadcast
+				//     outside 64..110 MHz (prevents wideband HF/CB QRN from engaging +/-75 kHz WBFM!).
 				eff_demod := app.cfg.demod_mode
 				if eff_demod == .Auto {
 					sel := tracker_find_selected(&app.tracker)
 					if sel != nil && (!app.manual_tune_lock || math.abs(sel.f_center_hz - app.tuned_freq_hz) <= 3000.0) {
-						eff_demod = recommended_demod_for_mod(sel.mod)
+						cand := recommended_demod_for_mod(sel.mod)
+						if (cand == .WBFM || cand == .WBFM_Stereo) && (app.tuned_freq_hz < 64_000_000.0 || app.tuned_freq_hz > 110_000_000.0) {
+							eff_demod = default_demod_for_freq(app.tuned_freq_hz)
+						} else {
+							eff_demod = cand
+						}
 					} else {
 						eff_demod = default_demod_for_freq(app.tuned_freq_hz)
 					}
@@ -1396,7 +1830,7 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 			}
 
 			// 4. Periodic archaeological spectrum analysis & 24-core parallel IQ classification (every 400 ms)
-			if now_ms - last_scan_ms >= 400 {
+			if app.retune_settle_ms == 0 && now_ms - last_scan_ms >= 400 {
 				last_scan_ms = now_ms
 				spectrum_analyze(&app.spec)
 				half_clean := 0.45 * app.fs_work
@@ -1446,39 +1880,100 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 				spectrum_push_waterfall(&app.spec, now_ms, v_lo, v_hi, MAX_WATERFALL_COLS)
 			}
 
-			// 6. Multi-tile Peak-Lock Seek continuation OR normal auto-hop tile advance
+			// 6. Continuous-VFO / Multi-tile Peak-Lock Seek continuation OR normal auto-hop tile advance
 			if app.seek_dir != 0 {
-				if now_ms >= app.seek_wait_ms && app.spec.total_frames >= 8 {
+				if app.retune_settle_ms == 0 && now_ms >= app.seek_wait_ms && app.spec.total_frames >= 8 {
 					spectrum_analyze(&app.spec)
 					half_clean := 0.45 * app.fs_work
 					lo_hz := math.max(app.cfg.start_freq_hz, app.center_freq_hz - half_clean)
 					hi_hz := math.min(app.cfg.stop_freq_hz, app.center_freq_hz + half_clean)
-					start_f := lo_hz if app.seek_dir > 0 else hi_hz
 					arrow := ">>" if app.seek_dir > 0 else "<<"
-					found, pk_hz, pk_dbm, pk_snr, pk_z := spectrum_seek_peak_in_span(
-						&app.spec, start_f, app.seek_dir, lo_hz, hi_hz,
-						app.active_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, app.seek_skip_cur,
-					)
-					if found {
-						app_tune_to_frequency(app, pk_hz, true)
-						app.tile_locked = true
-						app.seek_dir = 0
-						app.status_msg = fmt.tprintf(
-							"Seek %s PEAK LOCKED: %.5f MHz (%+.1fdBm | SNR %+.1fdB | Z=%.1f)",
-							arrow, pk_hz / 1e6, pk_dbm, pk_snr, pk_z,
+					if app.vfo_free_tune && !app.iq_replay.active {
+						// Continuous VFO seek across adjacent SDRplay windows (strictly monotonic from seek_origin_hz!)
+						if !app.seek_skip_cur {
+							if app.seek_dir > 0 {
+								lo_hz = math.clamp(app.seek_start_hz, lo_hz, hi_hz)
+							} else {
+								hi_hz = math.clamp(app.seek_start_hz, lo_hz, hi_hz)
+							}
+						}
+						start_f := app.seek_start_hz if app.seek_skip_cur else (lo_hz if app.seek_dir > 0 else hi_hz)
+						seek_demod := app.cfg.demod_mode if app.cfg.demod_mode != .Auto else default_demod_for_freq(app.center_freq_hz)
+						found, pk_hz, pk_dbm, pk_snr, pk_z := spectrum_seek_peak_in_span(
+							&app.spec, start_f, app.seek_dir, lo_hz, hi_hz,
+							seek_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, app.seek_skip_cur,
 						)
-					} else if app.seek_tiles_left > 1 {
-						app.seek_tiles_left -= 1
-						app_hop_seek_tile(app, app.tile_index + app.seek_dir, now_ms)
-						app.seek_wait_ms = now_ms + 600
-						app.seek_skip_cur = false
-						app.status_msg = fmt.tprintf(
-							"Seek %s scanning Tile %d/%d (%.2f MHz)... [Esc to cancel]",
-							arrow, app.tile_index + 1, app.tile_total, app.center_freq_hz / 1e6,
-						)
+						if found && ((app.seek_dir > 0 && pk_hz <= app.seek_origin_hz + 250.0) || (app.seek_dir < 0 && pk_hz >= app.seek_origin_hz - 250.0)) {
+							found = false
+						}
+						if found {
+							app_tune_to_frequency(app, pk_hz, true)
+							app.tile_locked = true
+							app.seek_dir = 0
+							app.status_msg = fmt.tprintf(
+								"VFO Seek %s PEAK LOCKED: %.5f MHz (%+.1fdBm | SNR %+.1fdB | Z=%.1f) [Win %.2f-%.2f MHz]",
+								arrow, pk_hz / 1e6, pk_dbm, pk_snr, pk_z,
+								app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6,
+							)
+						} else if app.seek_tiles_left > 1 {
+							app.seek_tiles_left -= 1
+							if app_hop_vfo_seek_window(app, app.seek_dir, now_ms) {
+								wait_ms: i64 = 620 if (!app.cfg.use_simulator && app.sdr_dev.streaming) else 350
+								app.seek_wait_ms = now_ms + wait_ms
+								hop_num := VFO_MAX_EMPTY_HOPS - app.seek_tiles_left + 1
+								app.status_msg = fmt.tprintf(
+									"VFO Seek %s retuned SDR -> %.3f..%.3f MHz (hop %d/%d)... [Esc to cancel]",
+									arrow, app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6, hop_num, VFO_MAX_EMPTY_HOPS,
+								)
+							} else {
+								lim_hz := SDR_MAX_FREQ_HZ if app.seek_dir > 0 else SDR_MIN_FREQ_HZ
+								app.seek_dir = 0
+								app_vfo_snap_tuned_in_window(app)
+								app.status_msg = fmt.tprintf("VFO Seek %s: reached SDR hardware limit (%.3f MHz)", arrow, lim_hz / 1e6)
+							}
+						} else {
+							app.seek_dir = 0
+							app_vfo_snap_tuned_in_window(app)
+							app.status_msg = fmt.tprintf(
+								"VFO Seek %s: scanned %d adjacent windows to %.2f..%.2f MHz, no signal above threshold",
+								arrow, VFO_MAX_EMPTY_HOPS, app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6,
+							)
+						}
 					} else {
-						app.seek_dir = 0
-						app.status_msg = fmt.tprintf("Seek %s: full span scanned, no signal above threshold", arrow)
+						// Multi-tile bounded span seek: enforce monotonic bounds across overlapping tiles!
+						if app.seek_dir > 0 {
+							lo_hz = math.clamp(app.seek_start_hz, lo_hz, hi_hz)
+						} else {
+							hi_hz = math.clamp(app.seek_start_hz, lo_hz, hi_hz)
+						}
+						start_f := lo_hz if app.seek_dir > 0 else hi_hz
+						found, pk_hz, pk_dbm, pk_snr, pk_z := spectrum_seek_peak_in_span(
+							&app.spec, start_f, app.seek_dir, lo_hz, hi_hz,
+							app.active_demod, app.cfg.squelch_enabled, app.cfg.squelch_dbm, app.seek_skip_cur,
+						)
+						if found && ((app.seek_dir > 0 && pk_hz <= app.seek_origin_hz + 250.0) || (app.seek_dir < 0 && pk_hz >= app.seek_origin_hz - 250.0)) {
+							found = false
+						}
+						if found {
+							app_tune_to_frequency(app, pk_hz, true)
+							app.tile_locked = true
+							app.seek_dir = 0
+							app.status_msg = fmt.tprintf(
+								"Seek %s PEAK LOCKED: %.5f MHz (%+.1fdBm | SNR %+.1fdB | Z=%.1f)",
+								arrow, pk_hz / 1e6, pk_dbm, pk_snr, pk_z,
+							)
+						} else if app.seek_tiles_left > 1 {
+							app.seek_tiles_left -= 1
+							app_hop_seek_tile(app, app.tile_index + app.seek_dir, app.seek_dir, now_ms)
+							app.seek_wait_ms = now_ms + 620
+							app.status_msg = fmt.tprintf(
+								"Seek %s scanning Tile %d/%d (%.2f MHz)... [Esc to cancel]",
+								arrow, app.tile_index + 1, app.tile_total, app.center_freq_hz / 1e6,
+							)
+						} else {
+							app.seek_dir = 0
+							app.status_msg = fmt.tprintf("Seek %s: full span scanned, no signal above threshold", arrow)
+						}
 					}
 				}
 			} else if app.tile_total > 1 && !app.tile_locked {
@@ -1493,9 +1988,13 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 						new_c = max_c
 					}
 					app.center_freq_hz = new_c
+					impulse_blanker_reset(&app.blanker)
+					iq_balance_reset(&app.iq_bal)
+					app.iq_cal_post_reset_done = false
 					spectrum_reset_integration(&app.spec, app.fs_work, new_c)
 					if !app.cfg.use_simulator && app.sdr_dev.streaming {
 						_ = sdr_input_retune(&app.sdr_dev, new_c, app.cfg.stop_freq_hz - app.cfg.start_freq_hz)
+						app.retune_settle_ms = now_ms + 120
 					}
 				}
 			}
@@ -1518,10 +2017,14 @@ dsp_worker_proc :: proc(t: ^thread.Thread) {
 app_run_auto_gain_calibration :: proc(app: ^App_State) {
 	if app.cfg.use_simulator {
 		sync.mutex_lock(&app.mutex)
+		app.auto_gain_managed = true
 		app.cfg.gain_policy = .Fixed_Locked
 		app.cfg.lna_state = 0 if app.center_freq_hz >= 60_000_000.0 else 1
 		app.cfg.if_gr_db = 28
+		app.last_cal_center_hz = app.center_freq_hz
+		app.last_cal_fm_notch = should_enable_fm_notch(app.cfg.fm_notch_mode, app.center_freq_hz)
 		app_sync_dbm_offset(app)
+		impulse_blanker_reset(&app.blanker)
 		spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 		zoom_reset(&app.zoom)
 		pk_dbm := -20.0 + app.spec.dbm_offset_db
@@ -1533,17 +2036,35 @@ app_run_auto_gain_calibration :: proc(app: ^App_State) {
 	// Run closed-loop hardware ADC peak calibration OUTSIDE the DSP mutex so streaming stays alive!
 	lna, gr, peak_db, margin_db := sdr_input_auto_calibrate_gain(&app.sdr_dev)
 	sync.mutex_lock(&app.mutex)
-	app.cfg.gain_policy = .Fixed_Locked
-	app.cfg.lna_state = lna
-	app.cfg.if_gr_db = gr
+	app.auto_gain_managed  = true
+	app.cfg.gain_policy    = .Fixed_Locked
+	app.cfg.lna_state      = lna
+	app.cfg.if_gr_db       = gr
+	app.last_cal_center_hz = app.center_freq_hz
+	app.last_cal_fm_notch  = app.sdr_dev.fm_notch_active
 	app_sync_dbm_offset(app)
+	impulse_blanker_reset(&app.blanker)
+	iq_balance_reset(&app.iq_bal)
+	app.iq_cal_post_reset_done = false
+	app.wb_ring_clear = true
+	app.retune_settle_ms = now_unix_ms() + 80
 	spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 	zoom_reset(&app.zoom)
+	fm_stereo_rds_reset(&app.demod.fm_mpx)
+	tracker_clear(&app.tracker)
 	pk_dbm := peak_db + app.spec.dbm_offset_db
-	app.status_msg = fmt.tprintf(
-		"AUTO-CAL FIXED-LOCK: LNA=%d GR=%ddB (Peak=%.1fdBm, Headroom=%.1fdB; baseline reset)",
-		lna, gr, pk_dbm, margin_db,
-	)
+	if app.vfo_free_tune {
+		app.status_msg = fmt.tprintf(
+			"AUTO-CAL: LNA=%d GR=%ddB (Hdr=%.0fdB) | VFO %.5f MHz [%.3f-%.3f MHz]",
+			lna, gr, margin_db, app.tuned_freq_hz / 1e6,
+			app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6,
+		)
+	} else {
+		app.status_msg = fmt.tprintf(
+			"AUTO-CAL FIXED-LOCK: LNA=%d GR=%ddB (Peak=%.1fdBm, Headroom=%.1fdB; baseline reset)",
+			lna, gr, pk_dbm, margin_db,
+		)
+	}
 	sync.mutex_unlock(&app.mutex)
 }
 
@@ -1640,23 +2161,35 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 		sync.mutex_lock(&app.mutex)
 		cur_fs := app.cfg.sample_rate_hz
 		cur_span := app.cfg.stop_freq_hz - app.cfg.start_freq_hz
+		is_vfo := app.vfo_free_tune && !app.iq_replay.active
 		use_sim := app.cfg.use_simulator
 		sync.mutex_unlock(&app.mutex)
 		new_fs, changed := term_prompt_sample_rate(ts, cur_fs)
 		if changed && math.abs(new_fs - cur_fs) >= 1000.0 {
+			req_span := sdr_usable_span_for_rate(new_fs) if is_vfo else cur_span
 			ok_hw := true
 			err_s := ""
 			if !use_sim {
-				ok_hw, err_s = sdr_input_set_sample_rate(&app.sdr_dev, new_fs, cur_span)
+				ok_hw, err_s = sdr_input_set_sample_rate(&app.sdr_dev, new_fs, req_span)
 			}
 			sync.mutex_lock(&app.mutex)
 			if ok_hw {
 				app.cfg.sample_rate_hz = new_fs
-				app.need_reset = true
-				app.status_msg = fmt.tprintf(
-					"Sample Rate set to %.2f MSPS (%d-bit ADC, usable span %.2f MHz)",
-					new_fs / 1e6, sdr_adc_bit_depth(new_fs), sdr_usable_span_for_rate(new_fs) / 1e6,
-				)
+				if app.vfo_free_tune && !app.iq_replay.active {
+					new_lo, new_hi, new_c := vfo_compute_centered_window(app.tuned_freq_hz, new_fs)
+					app_apply_vfo_window(app, new_lo, new_hi, new_c)
+					app.status_msg = fmt.tprintf(
+						"VFO Sample Rate: %.2f MSPS (%d-bit ADC | Window %.3f-%.3f MHz, span %.2f MHz)",
+						new_fs / 1e6, sdr_adc_bit_depth(new_fs),
+						new_lo / 1e6, new_hi / 1e6, (new_hi - new_lo) / 1e6,
+					)
+				} else {
+					app.need_reset = true
+					app.status_msg = fmt.tprintf(
+						"Sample Rate set to %.2f MSPS (%d-bit ADC, usable span %.2f MHz)",
+						new_fs / 1e6, sdr_adc_bit_depth(new_fs), sdr_usable_span_for_rate(new_fs) / 1e6,
+					)
+				}
 			} else {
 				app.status_msg = err_s
 			}
@@ -1729,6 +2262,7 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 				app.cfg.stop_freq_hz  = app.iq_replay.center_freq_hz + span_h
 				app.tuned_freq_hz     = app.iq_replay.center_freq_hz
 				app.tile_locked       = true
+				app.vfo_free_tune     = false
 				app.need_reset        = true
 			}
 			app.status_msg = msg
@@ -1944,14 +2478,32 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 			case .CB_Channel:
 				app_tune_cb_channel(app, parsed.cb_ch)
 			case .Single_Freq:
-				app_tune_to_frequency(app, parsed.freq_hz, true)
-				ch := cb_portugal_find_channel(parsed.freq_hz)
-				if ch > 0 {
-					app.status_msg = fmt.tprintf("Tuned %.5f MHz (Portugal CB CH%02d)", parsed.freq_hz / 1e6, ch)
+				app_enter_vfo_frequency(app, parsed.freq_hz)
+				ch := cb_portugal_find_channel(app.tuned_freq_hz)
+				if app.vfo_free_tune {
+					if ch > 0 {
+						app.status_msg = fmt.tprintf(
+							"VFO Tuned %.5f MHz (CB CH%02d) | Window %.3f-%.3f MHz (%.2f MSPS)",
+							app.tuned_freq_hz / 1e6, ch,
+							app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6,
+							app.cfg.sample_rate_hz / 1e6,
+						)
+					} else {
+						app.status_msg = fmt.tprintf(
+							"VFO Tuned %.5f MHz | Window %.3f-%.3f MHz (%.2f MSPS)",
+							app.tuned_freq_hz / 1e6,
+							app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6,
+							app.cfg.sample_rate_hz / 1e6,
+						)
+					}
+				} else if ch > 0 {
+					app.status_msg = fmt.tprintf("Tuned %.5f MHz (Portugal CB CH%02d)", app.tuned_freq_hz / 1e6, ch)
 				} else {
-					app.status_msg = fmt.tprintf("Tuned directly to %.5f MHz", parsed.freq_hz / 1e6)
+					app.status_msg = fmt.tprintf("Tuned directly to %.5f MHz", app.tuned_freq_hz / 1e6)
 				}
 			case .Scan_Range:
+				app.vfo_free_tune = false
+				app.seek_dir      = 0
 				app.cfg.mode = .Wideband_Scan
 				app.cfg.active_band_idx = CUSTOM_FILTER_BAND_SLOTS - 1
 				app.cfg.start_freq_hz = parsed.freq_hz
@@ -2003,9 +2555,12 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 			app.status_msg = fmt.tprintf("Jumped to #%02d %s @ %.5f MHz", sel.id, modulation_name(sel.mod), sel.f_center_hz / 1e6)
 		}
 
-	case 0x1b: // Bare Esc cancels active multi-tile frequency seek cleanly
+	case 0x1b: // Bare Esc cancels active multi-tile / VFO frequency seek cleanly
 		if app.seek_dir != 0 {
 			app.seek_dir = 0
+			if app.vfo_free_tune {
+				app_vfo_snap_tuned_in_window(app)
+			}
 			app.status_msg = "Peak-lock frequency seek CANCELLED"
 		}
 
@@ -2073,46 +2628,57 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 		app.status_msg = "RF Impulse Noise Blanker: ON" if app.cfg.impulse_blanker_on else "RF Impulse Noise Blanker: OFF"
 
 	case 'a': // Toggle Gain Policy: Fixed-Locked (optimal) <-> Hardware AGC [Shift+A = Antenna A/B/C!]
+		app.auto_gain_managed = false
 		app.cfg.gain_policy = .Hardware_AGC if app.cfg.gain_policy == .Fixed_Locked else .Fixed_Locked
 		if !app.cfg.use_simulator && app.sdr_dev.streaming {
 			_ = sdr_input_update_gain(&app.sdr_dev, app.cfg.gain_policy, app.cfg.if_gr_db, app.cfg.lna_state)
 		}
+		impulse_blanker_reset(&app.blanker)
 		spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 		app.status_msg = "Gain: FIXED-LOCK (optimal for sub-noise!)" if app.cfg.gain_policy == .Fixed_Locked else "Gain: HW-AGC (caution: shifts radiometric baseline!)"
 
 	case '[': // Decrease IF Gain Reduction (= higher gain)
+		app.auto_gain_managed = false
 		app.cfg.if_gr_db = max(i32(20), app.cfg.if_gr_db - 2)
 		app.cfg.gain_policy = .Fixed_Locked
 		if !app.cfg.use_simulator && app.sdr_dev.streaming {
 			_ = sdr_input_update_gain(&app.sdr_dev, .Fixed_Locked, app.cfg.if_gr_db, app.cfg.lna_state)
 		}
+		impulse_blanker_reset(&app.blanker)
 		spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 		app.status_msg = fmt.tprintf("Fixed IF GR=%d dB (higher gain; integration reset)", app.cfg.if_gr_db)
 
 	case ']': // Increase IF Gain Reduction (= lower gain / more headroom)
+		app.auto_gain_managed = false
 		app.cfg.if_gr_db = min(i32(59), app.cfg.if_gr_db + 2)
 		app.cfg.gain_policy = .Fixed_Locked
 		if !app.cfg.use_simulator && app.sdr_dev.streaming {
 			_ = sdr_input_update_gain(&app.sdr_dev, .Fixed_Locked, app.cfg.if_gr_db, app.cfg.lna_state)
 		}
+		impulse_blanker_reset(&app.blanker)
 		spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 		app.status_msg = fmt.tprintf("Fixed IF GR=%d dB (more headroom; integration reset)", app.cfg.if_gr_db)
 
 	case '{': // Decrease LNA state (= higher RF sensitivity)
+		app.auto_gain_managed = false
 		if app.cfg.lna_state > 0 { app.cfg.lna_state -= 1 }
 		app.cfg.gain_policy = .Fixed_Locked
 		if !app.cfg.use_simulator && app.sdr_dev.streaming {
 			_ = sdr_input_update_gain(&app.sdr_dev, .Fixed_Locked, app.cfg.if_gr_db, app.cfg.lna_state)
 		}
+		impulse_blanker_reset(&app.blanker)
 		spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 		app.status_msg = fmt.tprintf("Fixed LNAstate=%d (higher RF gain; integration reset)", app.cfg.lna_state)
 
 	case '}': // Increase LNA state (= more RF attenuation)
-		app.cfg.lna_state = min(u8(18), app.cfg.lna_state + 1)
+		app.auto_gain_managed = false
+		max_lna := sdr_max_lna_state_for_freq(app.sdr_dev.dev.hwVer, app.center_freq_hz) if (!app.cfg.use_simulator && app.sdr_dev.opened) else u8(18)
+		app.cfg.lna_state = min(max_lna, app.cfg.lna_state + 1)
 		app.cfg.gain_policy = .Fixed_Locked
 		if !app.cfg.use_simulator && app.sdr_dev.streaming {
 			_ = sdr_input_update_gain(&app.sdr_dev, .Fixed_Locked, app.cfg.if_gr_db, app.cfg.lna_state)
 		}
+		impulse_blanker_reset(&app.blanker)
 		spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
 		app.status_msg = fmt.tprintf("Fixed LNAstate=%d (more RF atten; integration reset)", app.cfg.lna_state)
 
@@ -2140,6 +2706,8 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 		app.status_msg = "Wideband tile hopping LOCKED" if app.tile_locked else "Wideband tile hopping RESUMED"
 
 	case '\t': // Tab: switch between Portugal CB and Wideband Scan
+		app.vfo_free_tune = false
+		app.seek_dir = 0
 		if app.cfg.mode == .CB_Portugal {
 			app.cfg.mode = .Wideband_Scan
 			app.cfg.active_band_idx = CUSTOM_FILTER_BAND_SLOTS - 1
@@ -2291,15 +2859,31 @@ handle_keypress :: proc(app: ^App_State, ts: ^Terminal_State, key: u8) -> bool {
 			app.cfg.spectrum_zoom, v_lo / 1e6, v_hi / 1e6, format_bw_short(v_hi - v_lo),
 		)
 
-	case '<': // Coarse tune down (-1 kHz; or -10 kHz in WBFM broadcast band!)
+	case '<': // Coarse tune down (-1 kHz; or -10 kHz in WBFM broadcast band; continuous VFO auto-shifts adjacent lower SDR window!)
 		step := 10_000.0 if (app.active_demod == .WBFM || app.active_demod == .WBFM_Stereo) else 1000.0
+		prev_c := app.center_freq_hz
 		app_tune_to_frequency(app, app.tuned_freq_hz - step, true)
-		app.status_msg = fmt.tprintf("Tuned DDC to %.5f MHz", app.tuned_freq_hz / 1e6)
+		if app.vfo_free_tune && math.abs(app.center_freq_hz - prev_c) > 1.0 {
+			app.status_msg = fmt.tprintf(
+				"VFO << SDR retuned %.5f MHz | Window %.3f-%.3f MHz (%.2f MSPS)",
+				app.tuned_freq_hz / 1e6, app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6, app.cfg.sample_rate_hz / 1e6,
+			)
+		} else {
+			app.status_msg = fmt.tprintf("Tuned DDC to %.5f MHz", app.tuned_freq_hz / 1e6)
+		}
 
-	case '>': // Coarse tune up (+1 kHz; or +10 kHz in WBFM broadcast band!)
+	case '>': // Coarse tune up (+1 kHz; or +10 kHz in WBFM broadcast band; continuous VFO auto-shifts adjacent higher SDR window!)
 		step := 10_000.0 if (app.active_demod == .WBFM || app.active_demod == .WBFM_Stereo) else 1000.0
+		prev_c := app.center_freq_hz
 		app_tune_to_frequency(app, app.tuned_freq_hz + step, true)
-		app.status_msg = fmt.tprintf("Tuned DDC to %.5f MHz", app.tuned_freq_hz / 1e6)
+		if app.vfo_free_tune && math.abs(app.center_freq_hz - prev_c) > 1.0 {
+			app.status_msg = fmt.tprintf(
+				"VFO >> SDR retuned %.5f MHz | Window %.3f-%.3f MHz (%.2f MSPS)",
+				app.tuned_freq_hz / 1e6, app.cfg.start_freq_hz / 1e6, app.cfg.stop_freq_hz / 1e6, app.cfg.sample_rate_hz / 1e6,
+			)
+		} else {
+			app.status_msg = fmt.tprintf("Tuned DDC to %.5f MHz", app.tuned_freq_hz / 1e6)
+		}
 
 	case ',': // Step Portugal CB channel DOWN (works in BOTH CB mode and Wideband Scan mode!)
 		cur := cb_portugal_find_channel(app.tuned_freq_hz)
@@ -2351,9 +2935,10 @@ main :: proc() {
 
 	// Initialize core DSP engines
 	fs_work, _, init_center, _ := choose_baseband_plan(&app.cfg)
-	app.dc_blocker = dc_blocker_init(0.9995)
-	app.iq_bal     = iq_balance_init(1e-4)
-	app.blanker    = impulse_blanker_init(6.5, app.cfg.impulse_blanker_on)
+	app.dc_blocker        = dc_blocker_init(0.9995)
+	app.iq_bal            = iq_balance_init(1e-4, !app.cfg.use_simulator && len(app.cfg.replay_file_path) == 0)
+	app.blanker           = impulse_blanker_init(6.5, app.cfg.impulse_blanker_on)
+	app.auto_gain_managed = app.cfg.auto_gain_on_start
 	app.spec       = spectrum_init(MAIN_FFT_SIZE, fs_work, init_center, app.cfg.integration_sec)
 	app.ddc        = ddc_init(fs_work, 65536)
 	app.zoom       = zoom_init()
@@ -2493,6 +3078,13 @@ main :: proc() {
 	// Optional automatic optimal Fixed-Gain + RF LNA calibration right at startup
 	if app.cfg.auto_gain_on_start {
 		app_run_auto_gain_calibration(app)
+		// Update startup snapshot's calibrated gain so pressing 'R' restores optimal startup gain cleanly!
+		if app.cfg.startup_memory_slot <= 0 {
+			sync.mutex_lock(&app.mutex)
+			app.startup_snap.cfg.lna_state = app.cfg.lna_state
+			app.startup_snap.cfg.if_gr_db  = app.cfg.if_gr_db
+			sync.mutex_unlock(&app.mutex)
+		}
 	}
 
 	// Non-interactive headless diagnostic capture mode (great for automated verification!)
@@ -2518,10 +3110,45 @@ main :: proc() {
 	for {
 		key := term_poll_key(50) // 50 ms non-blocking poll
 		force_redraw := false
+		should_quit := false
 		if key != 0 {
-			if !handle_keypress(app, &ts, key) {
+			for step_k := 0; step_k < 12 && key != 0; step_k += 1 {
+				if !handle_keypress(app, &ts, key) {
+					should_quit = true
+					break
+				}
+				force_redraw = true
+				// Stop batching immediately if a key scheduled cross-band auto-gain recalibration
+				sync.mutex_lock(&app.mutex)
+				recal_p := app.need_auto_gain_recal
+				sync.mutex_unlock(&app.mutex)
+				if recal_p {
+					break
+				}
+				if step_k + 1 < 12 {
+					key = term_poll_key(0)
+				}
+			}
+			if should_quit {
 				break
 			}
+		}
+
+		// Execute deferred cross-band auto-gain recalibration OUTSIDE app.mutex so DSP keeps streaming!
+		do_recal := false
+		sync.mutex_lock(&app.mutex)
+		if app.need_auto_gain_recal {
+			app.need_auto_gain_recal = false
+			do_recal = true
+		}
+		sync.mutex_unlock(&app.mutex)
+		if do_recal {
+			app_run_auto_gain_calibration(app)
+			sync.mutex_lock(&app.mutex)
+			if app.seek_dir != 0 {
+				app.seek_wait_ms = now_unix_ms() + 650
+			}
+			sync.mutex_unlock(&app.mutex)
 			force_redraw = true
 		}
 

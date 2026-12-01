@@ -89,39 +89,80 @@ term_poll_key :: proc(timeout_ms: i32) -> u8 {
 		return 0
 	}
 	ch := buf[0]
-	// Handle ANSI arrow & Shift+Arrow escape sequences (\x1b[A/B/C/D and \x1b[1;2C/D)
+	// Handle ANSI CSI/SS3 arrow & modifier+arrow escape sequences STRICTLY 1 byte at a time!
+	// Never read >1 byte greedily: rapid/held arrow repeats (\x1b[C\x1b[C...) would otherwise
+	// split the next sequence and leak literal '[' into stdin (accidentally stepping IF gain!).
 	if ch == 0x1b {
 		p2 := posix.pollfd{fd = posix.STDIN_FILENO, events = {.IN}}
-		if posix.poll(&p2, 1, 15) > 0 {
-			n2 := posix.read(posix.STDIN_FILENO, &buf[1], 6)
-			if n2 >= 2 && buf[1] == '[' {
-				switch buf[2] {
+		if posix.poll(&p2, 1, 15) <= 0 {
+			return 0x1b // Bare Escape key (cancels menus / cancels seek / closes help)
+		}
+		b1: [1]u8
+		if posix.read(posix.STDIN_FILENO, &b1[0], 1) <= 0 {
+			return 0x1b
+		}
+		if b1[0] == '[' {
+			// CSI sequence: read 1 byte at a time until final byte (0x40..0x7e)
+			seq: [16]u8
+			slen := 0
+			for slen < len(seq) {
+				if posix.poll(&p2, 1, 15) <= 0 {
+					break
+				}
+				cb: [1]u8
+				if posix.read(posix.STDIN_FILENO, &cb[0], 1) <= 0 {
+					break
+				}
+				seq[slen] = cb[0]
+				slen += 1
+				if cb[0] >= 0x40 && cb[0] <= 0x7e {
+					break // CSI final byte reached; next stdin byte is untouched!
+				}
+			}
+			if slen == 1 {
+				switch seq[0] {
 				case 'A': return 'k' // Up -> previous signal
 				case 'B': return 'j' // Down -> next signal
 				case 'C': return '>' // Right -> tune up
 				case 'D': return '<' // Left -> tune down
-				case '1':
-					// Modifier+Arrow sequences:
-					//   Shift+Right/Left (\x1b[1;2C/D) -> Peak-Lock Seek Forward / Backward
-					//   Alt+Right/Left   (\x1b[1;3C/D) -> Tuned RF Filter freq_end Right / Left ('K' / 'J')
-					//   Ctrl+Right/Left  (\x1b[1;5C/D) -> Tuned RF Filter freq_start Right / Left ('8' / '7')
-					if n2 >= 5 && buf[3] == ';' {
-						switch buf[4] {
-						case '2':
-							if buf[5] == 'C' { return ')' }
-							if buf[5] == 'D' { return '(' }
-						case '3':
-							if buf[5] == 'C' { return 'K' }
-							if buf[5] == 'D' { return 'J' }
-						case '5':
-							if buf[5] == 'C' { return '8' }
-							if buf[5] == 'D' { return '7' }
-						}
+				case 'c': return ')' // rxvt/urxvt Shift+Right -> Seek Forward
+				case 'd': return '(' // rxvt/urxvt Shift+Left  -> Seek Backward
+				}
+			} else if slen >= 4 && seq[0] == '1' && seq[1] == ';' {
+				// Modifier+Arrow sequences:
+				//   Shift+Right/Left (\x1b[1;2C/D) -> Peak-Lock Seek Forward / Backward
+				//   Alt+Right/Left   (\x1b[1;3C/D) -> Tuned RF Filter freq_end Right / Left ('K' / 'J')
+				//   Ctrl+Right/Left  (\x1b[1;5C/D) -> Tuned RF Filter freq_start Right / Left ('8' / '7')
+				fin := seq[slen - 1]
+				switch seq[2] {
+				case '2':
+					if fin == 'C' { return ')' }
+					if fin == 'D' { return '(' }
+				case '3':
+					if fin == 'C' { return 'K' }
+					if fin == 'D' { return 'J' }
+				case '5':
+					if fin == 'C' { return '8' }
+					if fin == 'D' { return '7' }
+				}
+			}
+			return 0 // Unrecognized complete CSI sequence cleanly discarded
+		} else if b1[0] == 'O' {
+			// SS3 application-mode arrow keys (\x1bOA/B/C/D)
+			if posix.poll(&p2, 1, 15) > 0 {
+				b2: [1]u8
+				if posix.read(posix.STDIN_FILENO, &b2[0], 1) > 0 {
+					switch b2[0] {
+					case 'A': return 'k'
+					case 'B': return 'j'
+					case 'C': return '>'
+					case 'D': return '<'
 					}
 				}
 			}
+			return 0
 		}
-		return 0x1b // Bare Escape key (cancels menus / cancels seek / closes help)
+		return 0 // Unknown Alt/ESC+char cleanly ignored
 	}
 	return ch
 }
@@ -814,12 +855,12 @@ term_show_full_help :: proc(ts: ^Terminal_State, ctx: ^UI_Context) {
 	append(&lines, "   0                  Reset Clarifier smoothly back to 0 Hz (exact nominal channel/frequency)")
 	append(&lines, "")
 	append(&lines, "2. TUNING, PEAK-LOCK SEEK, BANDS & PORTUGAL CB (27 MHz 40 CEPT CHANNELS)")
-	append(&lines, "   < / >  (Left/Right)Coarse frequency step DOWN / UP (-/+1 kHz; -/+10 kHz in WBFM; soft anti-pop fade)")
+	append(&lines, "   < / >  (Left/Right)Coarse frequency step DOWN / UP (-/+1 kHz; -/+10 kHz in WBFM; continuous VFO auto-shifts SDR window)")
 	append(&lines, "   ( / )  (Shift+L/R) Peak-Lock Frequency SEEK Backward / Forward (also \\ / /): scans for next signal")
-	append(&lines, "                      and STOPS automatically on its exact strongest peak! (Esc cancels multi-tile seek)")
+	append(&lines, "                      and STOPS automatically on its strongest peak! (VFO auto-hops adjacent SDR windows; Esc cancels)")
 	append(&lines, "   , / .              Step Portugal CB Channel DOWN / UP (CH01..CH40; works in CB AND Wideband Scan!)")
 	append(&lines, "   #                  Enter Portugal CB Channel number (1..40) directly")
-	append(&lines, "   g / G              Direct Go-To: freq (27.185, 14074k, 97.4), CB (ch19), span (14.0-14.35), or mem (42M)")
+	append(&lines, "   g / G              Direct Go-To: freq (27.185, 14074k, 97.4 -> Continuous VFO), CB (ch19), span (14.0-14.35), mem (42M)")
 	append(&lines, "   B  (Shift+b)       Open Band Preset menu (1-9,0: CB, 80m, 40m, 20m, 10m, FM, Air, 2m, Marine, PMR446)")
 	append(&lines, "   j / k  (Down / Up) Jump to Next / Previous detected signal in list (aliases: n = next, p = previous)")
 	append(&lines, "   Tab                Switch between Portugal CB (27 MHz) mode and Wideband Archaeological Scan mode")
@@ -1050,6 +1091,7 @@ UI_Context :: struct {
 	log_enabled    : bool,
 	log_entries    : u64,
 	tile_locked    : bool,
+	vfo_free_tune  : bool,
 	tile_index     : int,
 	tile_total     : int,
 	fm_notch_on    : bool,
@@ -1109,7 +1151,7 @@ ui_render_frame :: proc(ts: ^Terminal_State, ctx: ^UI_Context) {
 	// -----------------------------------------------------------------------
 	// 1. Header & Telemetry Banner (3 lines, ALL signal powers in -dBm!)
 	// -----------------------------------------------------------------------
-	mode_str := "PORTUGAL CB (27 MHz 40-CH)" if ctx.cfg.mode == .CB_Portugal else "WIDEBAND ARCHAEOLOGY SCAN"
+	mode_str := "PORTUGAL CB (27 MHz 40-CH)" if ctx.cfg.mode == .CB_Portugal else ("WIDEBAND VFO (CONTINUOUS)" if ctx.vfo_free_tune else "WIDEBAND ARCHAEOLOGY SCAN")
 	gain_str := "FIXED-LOCK" if ctx.cfg.gain_policy == .Fixed_Locked else "HW-AGC(!)"
 	nb_str   := "ON" if ctx.cfg.impulse_blanker_on else "OFF"
 	log_str  := fmt.tprintf("ON(%d)", ctx.log_entries) if ctx.log_enabled else "OFF"

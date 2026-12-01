@@ -99,11 +99,13 @@ FM_Stereo_RDS_Decoder :: struct {
 	deemph_r        : f64,
 	deemph_a        : f64,
 
-	// 57 kHz RDS BPSK baseband front-end + Costas loop + 1187.5 bps Manchester clock recovery
+	// 57 kHz RDS BPSK baseband front-end (6th-order Butterworth 2.0 kHz -> rejects 38 kHz L-R audio spillover!)
 	rds_lpf_i1      : Biquad_f64,
 	rds_lpf_i2      : Biquad_f64,
+	rds_lpf_i3      : Biquad_f64,
 	rds_lpf_q1      : Biquad_f64,
 	rds_lpf_q2      : Biquad_f64,
+	rds_lpf_q3      : Biquad_f64,
 	rds_free_phase  : f64, // Fallback 57 kHz oscillator when station is mono with RDS
 	rds_costas_ph   : f64, // Fine BPSK carrier phase trim (rad)
 	rds_costas_frq  : f64,
@@ -121,6 +123,9 @@ FM_Stereo_RDS_Decoder :: struct {
 	// IEC 62106 26-bit shift register & 4-block group assembler
 	rds_reg         : u32,
 	rds_bits_seen   : int,
+	rds_acq_pending : bool, // True after 1st Block-A hit; requires consecutive Block-B match to confirm sync!
+	rds_acq_bits    : int,
+	rds_acq_blk_a   : u16,
 	rds_expect_blk  : int, // 0=A, 1=B, 2=C, 3=D
 	rds_bit_in_blk  : int,
 	rds_bad_blks    : int,
@@ -159,11 +164,14 @@ fm_stereo_rds_configure :: proc(d: ^FM_Stereo_RDS_Decoder, fs_mpx: f64) {
 	d.diff_lpf2 = biquad_lowpass(fs, 15_000.0, 1.3065630)
 	d.deemph_a  = 1.0 - math.exp(-1.0 / (fs * 50e-6)) // 50 us EU/Portugal FM de-emphasis
 
-	// 57 kHz RDS baseband LPFs (2.4 kHz cutoff) + decimation to ~20..24 kS/s
-	d.rds_lpf_i1 = biquad_lowpass(fs, 2400.0, 0.5411961)
-	d.rds_lpf_i2 = biquad_lowpass(fs, 2400.0, 1.3065630)
-	d.rds_lpf_q1 = biquad_lowpass(fs, 2400.0, 0.5411961)
-	d.rds_lpf_q2 = biquad_lowpass(fs, 2400.0, 1.3065630)
+	// 57 kHz RDS baseband 6th-order Butterworth LPFs (2.0 kHz cutoff -> -36 dB/oct rejects 38 kHz L-R stereo spillover!)
+	// Exact 6th-order Butterworth Q values: 0.5176381, 0.7071068, 1.9318517
+	d.rds_lpf_i1 = biquad_lowpass(fs, 2000.0, 0.5176381)
+	d.rds_lpf_i2 = biquad_lowpass(fs, 2000.0, 0.7071068)
+	d.rds_lpf_i3 = biquad_lowpass(fs, 2000.0, 1.9318517)
+	d.rds_lpf_q1 = biquad_lowpass(fs, 2000.0, 0.5176381)
+	d.rds_lpf_q2 = biquad_lowpass(fs, 2000.0, 0.7071068)
+	d.rds_lpf_q3 = biquad_lowpass(fs, 2000.0, 1.9318517)
 	d.rds_decim_r = max(1, int(math.floor(fs / 22_000.0)))
 	rds_rate := fs / f64(d.rds_decim_r)
 	d.rds_sym_inc = 1187.5 / rds_rate
@@ -177,8 +185,8 @@ fm_stereo_rds_reset :: proc(d: ^FM_Stereo_RDS_Decoder) {
 	biquad_reset(&d.pilot_bpf1); biquad_reset(&d.pilot_bpf2)
 	biquad_reset(&d.sum_lpf1);   biquad_reset(&d.sum_lpf2)
 	biquad_reset(&d.diff_lpf1);  biquad_reset(&d.diff_lpf2)
-	biquad_reset(&d.rds_lpf_i1); biquad_reset(&d.rds_lpf_i2)
-	biquad_reset(&d.rds_lpf_q1); biquad_reset(&d.rds_lpf_q2)
+	biquad_reset(&d.rds_lpf_i1); biquad_reset(&d.rds_lpf_i2); biquad_reset(&d.rds_lpf_i3)
+	biquad_reset(&d.rds_lpf_q1); biquad_reset(&d.rds_lpf_q2); biquad_reset(&d.rds_lpf_q3)
 	d.pilot_phase = 0.0
 	d.pilot_freq = d.pilot_nom_freq
 	d.pilot_i_avg = 0.0
@@ -199,6 +207,9 @@ fm_stereo_rds_reset :: proc(d: ^FM_Stereo_RDS_Decoder) {
 	d.rds_prev_raw_bit = 0
 	d.rds_reg = 0
 	d.rds_bits_seen = 0
+	d.rds_acq_pending = false
+	d.rds_acq_bits = 0
+	d.rds_acq_blk_a = 0
 	d.rds_expect_blk = 0
 	d.rds_bit_in_blk = 0
 	d.rds_bad_blks = 0
@@ -263,15 +274,11 @@ rds_sanitize_char :: #force_inline proc(c: u8) -> u8 {
 
 // Decodes a synchronized 4-block (104-bit) RDS group (Group 0A/0B PS/AF/TA and Group 2A/2B RadioText).
 rds_process_group :: proc(d: ^FM_Stereo_RDS_Decoder) {
-	if !d.rds_grp_ok[0] && !d.rds_grp_ok[1] { return }
+	if !d.rds_grp_ok[0] || !d.rds_grp_ok[1] { return }
 	rds := &d.rds
 	rds.valid = true
 	rds.good_groups += 1
-
-	if d.rds_grp_ok[0] {
-		rds.pi_code = d.rds_grp_data[0]
-	}
-	if !d.rds_grp_ok[1] { return }
+	rds.pi_code = d.rds_grp_data[0]
 
 	blk_b := d.rds_grp_data[1]
 	grp_type := (blk_b >> 12) & 0x0F
@@ -340,18 +347,41 @@ rds_push_bit :: proc(d: ^FM_Stereo_RDS_Decoder, bit: u8) {
 	if d.rds_bits_seen < 26 { return }
 
 	if !d.rds.synced {
-		// Acquisition mode: test syndrome at every bit slide for Block A or B lock
+		// 2-block verified acquisition (Block A followed 26 bits later by Block B):
+		// cuts false-sync rate on random noise from 1/1024 (~1/sec) down to 1/1,048,576!
+		if d.rds_acq_pending {
+			d.rds_acq_bits += 1
+			if d.rds_acq_bits >= 26 {
+				syn_b := rds_compute_syndrome(d.rds_reg)
+				if syn_b == RDS_SYNDROME_B {
+					d.rds.synced = true
+					d.rds.good_blocks += 2
+					d.rds_grp_data = {}
+					d.rds_grp_ok = {}
+					d.rds_grp_data[0] = d.rds_acq_blk_a
+					d.rds_grp_ok[0] = true
+					d.rds_grp_data[1] = u16((d.rds_reg >> 10) & 0xFFFF)
+					d.rds_grp_ok[1] = true
+					d.rds_expect_blk = 2
+					d.rds_bit_in_blk = 0
+					d.rds_bad_blks = 0
+					d.rds_acq_pending = false
+					return
+				}
+				d.rds_acq_pending = false
+				// Fall through to check if current bit position itself is a valid Block A
+			} else {
+				return
+			}
+		}
 		syn := rds_compute_syndrome(d.rds_reg)
 		if syn == RDS_SYNDROME_A {
-			d.rds.synced = true
-			d.rds.good_blocks += 1
-			d.rds_grp_data = {}
-			d.rds_grp_ok = {}
-			d.rds_grp_data[0] = u16((d.rds_reg >> 10) & 0xFFFF)
-			d.rds_grp_ok[0] = true
-			d.rds_expect_blk = 1
-			d.rds_bit_in_blk = 0
-			d.rds_bad_blks = 0
+			pi_cand := u16((d.rds_reg >> 10) & 0xFFFF)
+			if pi_cand != 0 {
+				d.rds_acq_pending = true
+				d.rds_acq_bits = 0
+				d.rds_acq_blk_a = pi_cand
+			}
 		}
 		return
 	}
@@ -445,8 +475,10 @@ fm_stereo_rds_process_sample :: proc(d: ^FM_Stereo_RDS_Decoder, mpx: f64, want_s
 	phi57 := (3.0 * d.pilot_phase if d.pilot_locked else d.rds_free_phase) + d.rds_costas_ph
 	ri := biquad_process(&d.rds_lpf_i1, mpx * math.cos(phi57))
 	ri  = biquad_process(&d.rds_lpf_i2, ri)
+	ri  = biquad_process(&d.rds_lpf_i3, ri)
 	rq := biquad_process(&d.rds_lpf_q1, -mpx * math.sin(phi57))
 	rq  = biquad_process(&d.rds_lpf_q2, rq)
+	rq  = biquad_process(&d.rds_lpf_q3, rq)
 
 	// Decimate RDS complex baseband to ~20..24 kS/s for Costas BPSK + 1187.5 bps Manchester clock
 	d.rds_decim_cnt += 1
@@ -489,7 +521,7 @@ fm_stereo_rds_process_sample :: proc(d: ^FM_Stereo_RDS_Decoder, mpx: f64, want_s
 			if early + late > 1e-6 {
 				// If late > early, strobe was slightly early -> slow phase slightly so next strobe hits peak!
 				t_err := (early - late) / (early + late)
-				d.rds_sym_phase = math.clamp(d.rds_sym_phase + 0.06 * t_err, 0.0, 0.99)
+				d.rds_sym_phase = math.clamp(d.rds_sym_phase + 0.06 * t_err, -0.25, 0.99)
 			}
 
 			raw_bit: u8 = 1 if sym_val >= 0.0 else 0

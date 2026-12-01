@@ -1705,6 +1705,7 @@ verify_fade_seek_toml_memories_and_reset :: proc() -> (bool, string) {
 	app.tracker   = tracker_init()
 	app.memories  = memory_bank_init(toml_path)
 	defer {
+		sim_destroy(&app.sim)
 		memory_bank_destroy(&app.memories)
 		fir_destroy(&app.base_fir)
 		spectrum_destroy(&app.spec)
@@ -1730,11 +1731,280 @@ verify_fade_seek_toml_memories_and_reset :: proc() -> (bool, string) {
 	app_reset_to_startup_state(app)
 	if app.active_mem_slot != 0 || math.abs(app.tuned_freq_hz - 27_185_000.0) > 1.0 ||
 	   app.cfg.mode != .CB_Portugal || app.cfg.antenna_port != .Port_A ||
-	   math.abs(app.cfg.sample_rate_hz - 6_000_000.0) > 1.0 || app.cfg.audio_bpf_enabled {
+	   math.abs(app.cfg.sample_rate_hz - 6_000_000.0) > 1.0 || app.cfg.audio_bpf_enabled || app.vfo_free_tune {
 		return false, "app_reset_to_startup_state did not restore exact startup snapshot"
 	}
 
-	return true, fmt.tprintf("MicroFade(max_step=%.3f), Seek(3/3 Fwd+Bwd OK), TOML(1..10000 slots), Recall & StartupReset OK", max_step)
+	// 9F. Continuous ICOM IC-R9500-Style VFO Tuning & Adjacent-Window Seek ('g <freq>', </>, Shift+</>)
+	// Simulate starting from `make run-scan` (26.8..27.6 MHz, 6 MSPS) and entering frequencies via `g`:
+	app.cfg.mode = .Wideband_Scan
+	app.cfg.start_freq_hz = 26_800_000.0
+	app.cfg.stop_freq_hz  = 27_600_000.0
+	app.cfg.sample_rate_hz = 6_000_000.0
+	app.cfg.demod_mode = .Auto
+	app.vfo_free_tune = false
+	app_configure_baseband(app)
+
+	// Verify VFO entry & full hardware-flat usable span across 2, 4, 6, 8, and 10 MSPS sample rates
+	vfo_rates := [5]f64{2_000_000.0, 4_000_000.0, 6_000_000.0, 8_000_000.0, 10_000_000.0}
+	for fs_r in vfo_rates {
+		app.cfg.sample_rate_hz = fs_r
+		app.vfo_free_tune = false
+		app_enter_vfo_frequency(app, 97_400_000.0)
+		exp_span := sdr_usable_span_for_rate(fs_r)
+		exp_fs, exp_decim, _, _ := choose_baseband_plan(&app.cfg)
+		got_span := app.cfg.stop_freq_hz - app.cfg.start_freq_hz
+		if !app.vfo_free_tune || app.tile_total != 1 || app.base_decim != exp_decim ||
+		   math.abs(app.fs_work - exp_fs) > 1.0 || math.abs(got_span - exp_span) > 2.0 ||
+		   math.abs(app.tuned_freq_hz - app.center_freq_hz) < 40_000.0 ||
+		   app.active_demod != .WBFM_Stereo {
+			return false, fmt.tprintf("VFO entry failed at %.1f MSPS: span=%.0f exp=%.0f decim=%d/%d tiles=%d dc_off=%.0f demod=%v",
+				fs_r / 1e6, got_span, exp_span, app.base_decim, exp_decim, app.tile_total,
+				math.abs(app.tuned_freq_hz - app.center_freq_hz), app.active_demod)
+		}
+	}
+
+	// Set 6.0 MSPS (4.8 MHz usable span) and test strict contiguous Right/Left adjacent window hopping!
+	app.cfg.sample_rate_hz = 6_000_000.0
+	app.vfo_free_tune = false
+	app_enter_vfo_frequency(app, 97_400_000.0)
+	win1_lo := app.cfg.start_freq_hz
+	win1_hi := app.cfg.stop_freq_hz
+	win1_c  := app.center_freq_hz
+
+	// Stepping inside [win1_lo .. win1_hi] must NOT retune SDR LO
+	app_tune_to_frequency(app, win1_hi - 10_000.0, true)
+	if math.abs(app.center_freq_hz - win1_c) > 1.0 {
+		return false, "VFO retuned prematurely while still inside current SDR window"
+	}
+
+	// Stepping RIGHT past win1_hi -> must shift cleanly to exact contiguous HIGHER SDR window [win1_hi .. win1_hi + 4.8 MHz]!
+	step_up_f := win1_hi + 10_000.0
+	app_tune_to_frequency(app, step_up_f, true)
+	win2_lo := app.cfg.start_freq_hz
+	win2_hi := app.cfg.stop_freq_hz
+	win2_c  := app.center_freq_hz
+	if math.abs(win2_lo - win1_hi) > 5.0 ||
+	   math.abs((win2_hi - win2_lo) - 4_800_000.0) > 5.0 ||
+	   step_up_f < win2_lo || step_up_f > win2_hi {
+		return false, fmt.tprintf("VFO right-edge shift invalid: win1=%.3f..%.3f win2=%.3f..%.3f tuned=%.3f",
+			win1_lo/1e6, win1_hi/1e6, win2_lo/1e6, win2_hi/1e6, step_up_f/1e6)
+	}
+
+	// Stepping LEFT 1 step back to seam win2_lo must NOT ping-pong retune!
+	app_tune_to_frequency(app, step_up_f - 10_000.0, true)
+	if math.abs(app.center_freq_hz - win2_c) > 1.0 {
+		return false, "VFO ping-pong retuned on 1 step back to window seam"
+	}
+
+	// Stepping LEFT past win2_lo -> must return to EXACT contiguous LOWER SDR window [win2_lo - 4.8 MHz .. win2_lo] == win1!
+	step_dn_f := win2_lo - 10_000.0
+	app_tune_to_frequency(app, step_dn_f, true)
+	win3_lo := app.cfg.start_freq_hz
+	win3_hi := app.cfg.stop_freq_hz
+	if math.abs(win3_hi - win2_lo) > 5.0 ||
+	   math.abs(win3_lo - win1_lo) > 5.0 ||
+	   math.abs((win3_hi - win3_lo) - 4_800_000.0) > 5.0 {
+		return false, fmt.tprintf("VFO left-edge shift invalid: win2=%.3f..%.3f win3=%.3f..%.3f tuned=%.3f",
+			win2_lo/1e6, win2_hi/1e6, win3_lo/1e6, win3_hi/1e6, step_dn_f/1e6)
+	}
+
+	// Stepping LEFT past win1_lo -> must shift to exact contiguous LOWER SDR window [win1_lo - 4.8 MHz .. win1_lo] (ZERO jump-back!)
+	step_dn2_f := win3_lo - 10_000.0
+	app_tune_to_frequency(app, step_dn2_f, true)
+	win0_lo := app.cfg.start_freq_hz
+	win0_hi := app.cfg.stop_freq_hz
+	if math.abs(win0_hi - win3_lo) > 5.0 ||
+	   win0_hi > win3_lo + 1.0 ||
+	   math.abs((win0_hi - win0_lo) - 4_800_000.0) > 5.0 {
+		return false, fmt.tprintf("VFO 2nd left-edge shift jumped back: win3=%.3f..%.3f win0=%.3f..%.3f",
+			win3_lo/1e6, win3_hi/1e6, win0_lo/1e6, win0_hi/1e6)
+	}
+
+	// Test VFO Peak-Lock Seek crossing into the next adjacent HIGHER and LOWER windows (no wrap-around!)
+	app.cfg.sample_rate_hz = 2_000_000.0 // 1.536 MHz usable span, fast FFT populate
+	app.vfo_free_tune = false
+	app_enter_vfo_frequency(app, 100_000_000.0)
+	// Populate current window with pure AWGN (no signals) -> Shift+Right MUST hop UP to next window!
+	vfo_w1_lo := app.cfg.start_freq_hz
+	vfo_w1_hi := app.cfg.stop_freq_hz
+	vfo_w1_c  := app.center_freq_hz
+	clear(&app.sim.emitters)
+	vfo_iq := make([]complex128, 32768)
+	defer delete(vfo_iq)
+	for _ in 0 ..< 6 {
+		sim_generate_block(&app.sim, vfo_iq)
+		_ = spectrum_push_samples(&app.spec, vfo_iq)
+	}
+	spectrum_analyze(&app.spec)
+	app_start_frequency_seek(app, +1)
+	if app.seek_dir != +1 || math.abs(app.cfg.start_freq_hz - vfo_w1_hi) > 5.0 ||
+	   app.tuned_freq_hz < app.cfg.start_freq_hz || app.tuned_freq_hz > app.cfg.stop_freq_hz {
+		return false, fmt.tprintf("VFO seek UP did not hop to contiguous higher window: c1=%.3f c2=%.3f lo2=%.3f hi1=%.3f tuned=%.3f dir=%d",
+			vfo_w1_c/1e6, app.center_freq_hz/1e6, app.cfg.start_freq_hz/1e6, vfo_w1_hi/1e6, app.tuned_freq_hz/1e6, app.seek_dir)
+	}
+	// Inject a strong station in the newly hopped higher window and verify peak-lock locates it monotonically!
+	next_sig_hz := app.center_freq_hz + 250_000.0
+	clear(&app.sim.emitters)
+	append(&app.sim.emitters, Sim_Emitter{label = "VFO-UP-SIG", mod = .NBFM, freq_hz = next_sig_hz, bw_hz = 8000.0, snr_db = 20.0, pitch_f0_hz = 150.0})
+	for _ in 0 ..< 8 {
+		sim_generate_block(&app.sim, vfo_iq)
+		_ = spectrum_push_samples(&app.spec, vfo_iq)
+	}
+	spectrum_analyze(&app.spec)
+	v_lo_s := math.clamp(app.seek_start_hz, app.cfg.start_freq_hz, app.cfg.stop_freq_hz)
+	ok_vu, pk_vu, _, _, _ := spectrum_seek_peak_in_span(
+		&app.spec, v_lo_s, +1, v_lo_s, app.cfg.stop_freq_hz, .FM, false, -110.0, app.seek_skip_cur,
+	)
+	if !ok_vu || math.abs(pk_vu - next_sig_hz) > 1500.0 || pk_vu <= app.seek_origin_hz {
+		return false, fmt.tprintf("VFO seek UP failed to lock signal in next window: ok=%v pk=%.4f exp=%.4f", ok_vu, pk_vu/1e6, next_sig_hz/1e6)
+	}
+	app_tune_to_frequency(app, pk_vu, true)
+
+	// Now clear signals and seek DOWN (-1) -> must hop to next adjacent LOWER window!
+	vfo_w2_c := app.center_freq_hz
+	vfo_w2_lo := app.cfg.start_freq_hz
+	spectrum_reset_integration(&app.spec, app.fs_work, app.center_freq_hz)
+	clear(&app.sim.emitters)
+	for _ in 0 ..< 6 {
+		sim_generate_block(&app.sim, vfo_iq)
+		_ = spectrum_push_samples(&app.spec, vfo_iq)
+	}
+	spectrum_analyze(&app.spec)
+	app_start_frequency_seek(app, -1)
+	if app.seek_dir != -1 || math.abs(app.cfg.stop_freq_hz - vfo_w2_lo) > 5.0 ||
+	   app.tuned_freq_hz < app.cfg.start_freq_hz || app.tuned_freq_hz > app.cfg.stop_freq_hz {
+		return false, fmt.tprintf("VFO seek DOWN did not hop to contiguous lower window: c2=%.3f c3=%.3f hi3=%.3f lo2=%.3f tuned=%.3f dir=%d",
+			vfo_w2_c/1e6, app.center_freq_hz/1e6, app.cfg.stop_freq_hz/1e6, vfo_w2_lo/1e6, app.tuned_freq_hz/1e6, app.seek_dir)
+	}
+	// Stepping Left Arrow immediately during an active Seek DOWN hop must keep moving DOWN inside the lower window (NEVER jump back UP!)
+	hop_dn_lo := app.cfg.start_freq_hz
+	hop_dn_hi := app.cfg.stop_freq_hz
+	app_tune_to_frequency(app, app.tuned_freq_hz - 10_000.0, true)
+	if app.cfg.stop_freq_hz > hop_dn_hi + 1.0 || app.tuned_freq_hz < hop_dn_lo || app.tuned_freq_hz > hop_dn_hi {
+		return false, fmt.tprintf("Left Arrow during Seek DOWN jumped back up: win=%.3f..%.3f tuned=%.3f",
+			app.cfg.start_freq_hz/1e6, app.cfg.stop_freq_hz/1e6, app.tuned_freq_hz/1e6)
+	}
+
+	// Verify hardware limit stopping (50 kHz low limit & 2000 MHz high limit)
+	app_enter_vfo_frequency(app, 100_000.0)
+	if app_hop_vfo_seek_window(app, -1, now_unix_ms()) {
+		return false, "VFO seek DOWN should stop cleanly at 50 kHz lower hardware limit"
+	}
+	app_enter_vfo_frequency(app, 1_999_900_000.0)
+	if app_hop_vfo_seek_window(app, +1, now_unix_ms()) {
+		return false, "VFO seek UP should stop cleanly at 2000 MHz upper hardware limit"
+	}
+
+	// Verify Band Preset, CB Channel, Memory Recall & Startup Reset cleanly exit VFO mode
+	app_enter_vfo_frequency(app, 97_400_000.0)
+	app_tune_cb_channel(app, 19)
+	if app.vfo_free_tune { return false, "app_tune_cb_channel did not exit VFO mode" }
+	app_enter_vfo_frequency(app, 97_400_000.0)
+	app_apply_band_preset(app, BAND_PRESETS[3], 3)
+	if app.vfo_free_tune { return false, "app_apply_band_preset did not exit VFO mode" }
+	app_enter_vfo_frequency(app, 97_400_000.0)
+	app_reset_to_startup_state(app)
+	if app.vfo_free_tune { return false, "app_reset_to_startup_state did not restore vfo_free_tune=false" }
+
+	// 9G. Verify Anti-Ghost Widely-Linear I/Q Image Canceller, Blanker Band-Jump Recovery & WBFM Spur-Free Seek!
+	// (1) Impulse_Blanker sustained +34 dB band jump (0.004 -> 0.20) must NOT lock up into permanent hard-limiting!
+	nb_jmp := impulse_blanker_init(6.5, true)
+	nb_buf := make([]complex128, 4096)
+	defer delete(nb_buf)
+	for i in 0 ..< len(nb_buf) { nb_buf[i] = complex(0.004, 0.0) }
+	impulse_blanker_process_block(&nb_jmp, nb_buf)
+	for i in 0 ..< len(nb_buf) {
+		ph := TWO_PI * 100_000.0 * f64(i) / 6_000_000.0
+		nb_buf[i] = complex(0.20 * math.cos(ph), 0.20 * math.sin(ph))
+	}
+	impulse_blanker_process_block(&nb_jmp, nb_buf)
+	tail_mag := math.hypot(real(nb_buf[2048]), imag(nb_buf[2048]))
+	if tail_mag < 0.18 || tail_mag > 0.22 {
+		return false, fmt.tprintf("Impulse_Blanker locked up on sustained band power jump: tail_mag=%.4f (expected 0.20)", tail_mag)
+	}
+
+	// (2) 5-Tap Widely-Linear I/Q Mirror Canceller suppresses a frequency-dependent -28 dB Zero-IF mirror ghost by >25 dB!
+	fs_iq :: 6_000_000.0
+	fc_iq :: 98_520_000.0
+	se_iq := spectrum_init(4096, fs_iq, fc_iq, 2.0)
+	defer spectrum_destroy(&se_iq)
+	iq_eq := iq_balance_init(1e-4, true)
+	rng_iq: u64 = 0x1234_ABCD_5678
+	iq_chunk := make([]complex128, 4096 * 12)
+	defer delete(iq_chunk)
+	// Build two strong stations at -1.12 MHz (97.40 MHz) and +1.78 MHz (100.30 MHz) with a realistic
+	// frequency-dependent MSi001 Zero-IF I/Q imbalance: g_flat = 0.02 + j*0.015, plus 1-sample delay term 0.018*conj(x[n-1])!
+	gen_imbalanced_block :: proc(dst: []complex128, ph1, ph2: ^f64, rng: ^u64, fs: f64) {
+		prev_s: complex128 = 0
+		for i in 0 ..< len(dst) {
+			ph1^ += TWO_PI * (-1_120_000.0) / fs
+			ph2^ += TWO_PI * (+1_780_000.0) / fs
+			if ph1^ < -math.PI { ph1^ += TWO_PI }
+			if ph2^ >  math.PI { ph2^ -= TWO_PI }
+			ni, nq := sim_rand_gauss_pair(rng)
+			s := complex(0.35 * math.cos(ph1^), 0.35 * math.sin(ph1^)) +
+			     complex(0.30 * math.cos(ph2^), 0.30 * math.sin(ph2^)) +
+			     complex(0.0004 * ni, 0.0004 * nq)
+			// Inject flat + frequency-tilted mirror leakage (~-28..-31 dB below carrier)
+			dst[i] = s + complex(0.020, 0.015) * conj(s) + complex(0.018, -0.008) * conj(prev_s)
+			prev_s = s
+		}
+	}
+	ph_s1 := 0.0; ph_s2 := 0.7
+	gen_imbalanced_block(iq_chunk, &ph_s1, &ph_s2, &rng_iq, fs_iq)
+	_ = spectrum_push_samples(&se_iq, iq_chunk)
+	spectrum_analyze(&se_iq)
+	b_src1 := spectrum_freq_to_bin(&se_iq, 97_400_000.0)
+	b_img1 := spectrum_freq_to_bin(&se_iq, 99_640_000.0)
+	irr_before_db := power_to_db(se_iq.psd_avg[b_src1] / max(1e-20, se_iq.psd_avg[b_img1]))
+
+	// Adapt equalizer for 4 cycles and measure post-cancellation IRR!
+	for _ in 0 ..< 4 {
+		_ = iq_balance_adapt_from_coh_frames(&iq_eq, se_iq.coh_frames, se_iq.coh_count, se_iq.noise_floor, se_iq.win.norm_tone)
+		spectrum_reset_integration(&se_iq, fs_iq, fc_iq)
+		gen_imbalanced_block(iq_chunk, &ph_s1, &ph_s2, &rng_iq, fs_iq)
+		iq_balance_process_block(&iq_eq, iq_chunk)
+		_ = spectrum_push_samples(&se_iq, iq_chunk)
+		spectrum_analyze(&se_iq)
+	}
+	irr_after_db := power_to_db(se_iq.psd_avg[b_src1] / max(1e-20, se_iq.psd_avg[b_img1]))
+	if irr_after_db < irr_before_db + 25.0 || irr_after_db < 55.0 {
+		return false, fmt.tprintf("Widely-linear I/Q mirror canceller too weak: before=%.1fdB after=%.1fdB (pairs=%d)",
+			irr_before_db, irr_after_db, iq_eq.meas_pairs)
+	}
+
+	// (3) WBFM Peak-Lock Seek must skip a loud narrow 1.5 kHz PC clock spur at 100.000 MHz and lock real 100.300 MHz FM!
+	se_fm := spectrum_init(4096, 6_000_000.0, 99_500_000.0, 2.0)
+	defer spectrum_destroy(&se_fm)
+	se_fm.total_frames = 40
+	se_fm.eff_averages = 26.0
+	for b in 0 ..< se_fm.fft_size {
+		fb := spectrum_bin_to_freq(&se_fm, b)
+		se_fm.noise_floor[b] = 1e-8
+		p := 1e-8
+		// Loud +45 dB narrow 1.5 kHz PC clock oscillator spur at 100.000 MHz
+		if math.abs(fb - 100_000_000.0) <= 900.0 {
+			p += 1e-8 * 30_000.0
+		}
+		// Real 150 kHz-wide FM broadcast station at 100.300 MHz (+25 dB)
+		df_fm := math.abs(fb - 100_300_000.0)
+		if df_fm <= 80_000.0 {
+			p += 1e-8 * 300.0 * math.exp(-(df_fm / 55_000.0) * (df_fm / 55_000.0))
+		}
+		se_fm.psd_avg[b] = p
+	}
+	spectrum_analyze(&se_fm)
+	ok_fm_sk, pk_fm_sk, _, _, _ := spectrum_seek_peak_in_span(
+		&se_fm, 99_600_000.0, +1, 97_200_000.0, 101_800_000.0, .WBFM_Stereo, false, -110.0, true,
+	)
+	if !ok_fm_sk || math.abs(pk_fm_sk - 100_300_000.0) > 15_000.0 {
+		return false, fmt.tprintf("WBFM seek failed to skip 100.000MHz clock spur -> 100.300MHz FM: ok=%v pk=%.4f MHz",
+			ok_fm_sk, pk_fm_sk / 1e6)
+	}
+
+	return true, fmt.tprintf("MicroFade(%.3f), Seek+VFO(2-10MSPS), WL-IQ(%.0f->%.0fdB IRR), NB-Jump, FM-SpurSkip, TOML & Reset OK",
+		max_step, irr_before_db, irr_after_db)
 }
 
 // ---------------------------------------------------------------------------

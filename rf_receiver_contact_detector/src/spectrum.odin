@@ -706,12 +706,13 @@ spectrum_seek_peak_in_span :: proc(
 	smooth_bw_hz := 1_800.0
 	bridge_hz    := 2_500.0
 	max_lobe_hz  := 20_000.0
+	is_wbfm      := (demod == .WBFM || demod == .WBFM_Stereo)
 	switch demod {
 	case .WBFM, .WBFM_Stereo:
-		min_skip_hz  = 110_000.0
-		smooth_bw_hz = 28_000.0
-		bridge_hz    = 45_000.0
-		max_lobe_hz  = 240_000.0
+		min_skip_hz  = 135_000.0
+		smooth_bw_hz = 40_000.0
+		bridge_hz    = 35_000.0
+		max_lobe_hz  = 220_000.0
 	case .CW:
 		min_skip_hz  = 450.0
 		smooth_bw_hz = 150.0
@@ -736,12 +737,14 @@ spectrum_seek_peak_in_span :: proc(
 	bridge_bins   := max(2, int(math.round(bridge_hz / se.bin_hz)))
 	max_lobe_bins := max(6, int(math.round(max_lobe_hz / se.bin_hz)))
 	enbw          := max(1.0, se.win.enbw_bins)
+	dc_bin        := n / 2
+	dc_guard_bins := max(2, int(math.round((12_000.0 if is_wbfm else 1_200.0) / se.bin_hz)))
 
 	// Helper evaluating exact mode-matched local excess, dBm, SNR, Z-score, and activity flag at bin b in O(1).
 	// Uses local_z over [b - half_sm .. b + half_sm] (never wide 150 kHz boxcar shoulders!) so seek enters
 	// cleanly on the true signal skirt and climbs straight to the exact strongest peak!
 	eval_bin :: proc(
-		se: ^Spectrum_Engine, b, half_sm, n: int, enbw: f64, sq_en: bool, sq_dbm: f64,
+		se: ^Spectrum_Engine, b, half_sm, n: int, enbw: f64, is_wbfm, sq_en: bool, sq_dbm: f64,
 	) -> (active: bool, sm_excess: f64, pwr_dbm: f64, snr_db: f64, z_val: f64) {
 		l := max(0, b - half_sm)
 		r := min(n, b + half_sm + 1)
@@ -754,7 +757,14 @@ spectrum_seek_peak_in_span :: proc(
 		l_indep := max(1.0, f64(max(1, r - l)) / enbw)
 		m_eff   := max(1.0, se.eff_averages)
 		z_val   = ex_ratio * math.sqrt(l_indep * m_eff)
-		stat_hit := (z_val >= 4.5) || (e_band >= 2.2 * n_band)
+		stat_hit: bool
+		if is_wbfm {
+			// Require real broadcast-strength excess (>= -1.8 dB SNR across 40 kHz) so faint -6 dB noise
+			// ripples and Zero-IF DC skirts never stop WBFM broadcast seek!
+			stat_hit = (e_band >= 1.65 * n_band) && (z_val >= 8.0)
+		} else {
+			stat_hit = (z_val >= 4.5) || (e_band >= 2.2 * n_band)
+		}
 		sq_hit   := (!sq_en) || (pwr_dbm >= sq_dbm)
 		active   = stat_hit && sq_hit
 		return
@@ -763,7 +773,7 @@ spectrum_seek_peak_in_span :: proc(
 	b := b_lo if dir > 0 else b_hi
 	if skip_current {
 		cur_b := math.clamp(spectrum_freq_to_bin(se, cur_freq_hz), b_lo, b_hi)
-		_, start_ex, _, _, _ := eval_bin(se, cur_b, half_sm, n, enbw, squelch_enabled, squelch_dbm)
+		_, start_ex, _, _, _ := eval_bin(se, cur_b, half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
 		b = cur_b + dir * min_skip_bins
 		if b < b_lo || b > b_hi {
 			return false, 0.0, -200.0, -30.0, 0.0
@@ -771,11 +781,11 @@ spectrum_seek_peak_in_span :: proc(
 		// Exit the current signal's skirt (break early if we hit a valley and start climbing a neighbor!)
 		prev_ex := start_ex
 		for b >= b_lo && b <= b_hi {
-			act, ex, _, _, _ := eval_bin(se, b, half_sm, n, enbw, squelch_enabled, squelch_dbm)
+			act, ex, _, _, _ := eval_bin(se, b, half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
 			if !act {
 				break
 			}
-			if ex > prev_ex * 1.18 && prev_ex < start_ex * 0.45 {
+			if ex > prev_ex * 1.18 && (prev_ex < start_ex * 0.45 || ex > start_ex * 1.5) {
 				break
 			}
 			if ex < prev_ex {
@@ -785,49 +795,128 @@ spectrum_seek_peak_in_span :: proc(
 		}
 	}
 
-	// Scan in requested direction until entering the next active signal
-	b_enter := -1
+	// Scan in requested direction, climbing each candidate lobe and skipping Zero-IF DC artifacts
+	// or narrow 1..4 kHz PC/USB clock spurs when seeking wideband FM broadcast stations!
+	best_b   := -1
+	best_dbm := -200.0
+	best_snr := -30.0
+	best_z   := 0.0
+
 	for b >= b_lo && b <= b_hi {
-		act, _, _, _, _ := eval_bin(se, b, half_sm, n, enbw, squelch_enabled, squelch_dbm)
-		if act {
-			b_enter = b
-			break
-		}
-		b += dir
-	}
-	if b_enter < 0 {
-		return false, 0.0, -200.0, -30.0, 0.0
-	}
-
-	// Climb across the entire contiguous lobe to locate its exact strongest point!
-	best_b     := b_enter
-	best_ex    := -1.0
-	best_dbm   := -200.0
-	best_snr   := -30.0
-	best_z     := 0.0
-	gap_cnt    := 0
-	lobe_steps := 0
-
-	scan_b := b_enter
-	for scan_b >= b_lo && scan_b <= b_hi && lobe_steps < max_lobe_bins {
-		act, ex, pdbm, snr, zv := eval_bin(se, scan_b, half_sm, n, enbw, squelch_enabled, squelch_dbm)
-		if act {
-			gap_cnt = 0
-			if ex > best_ex {
-				best_ex  = ex
-				best_b   = scan_b
-				best_dbm = pdbm
-				best_snr = snr
-				best_z   = zv
-			}
-		} else {
-			gap_cnt += 1
-			if gap_cnt > bridge_bins {
+		b_enter := -1
+		for b >= b_lo && b <= b_hi {
+			act, _, _, _, _ := eval_bin(se, b, half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
+			if act {
+				b_enter = b
 				break
 			}
+			b += dir
 		}
-		scan_b += dir
-		lobe_steps += 1
+		if b_enter < 0 {
+			return false, 0.0, -200.0, -30.0, 0.0
+		}
+
+		// Climb across the entire contiguous lobe to locate its exact strongest point!
+		cand_b     := b_enter
+		cand_ex    := -1.0
+		cand_dbm   := -200.0
+		cand_snr   := -30.0
+		cand_z     := 0.0
+		gap_cnt    := 0
+		lobe_steps := 0
+
+		scan_b := b_enter
+		for scan_b >= b_lo && scan_b <= b_hi && lobe_steps < max_lobe_bins {
+			act, ex, pdbm, snr, zv := eval_bin(se, scan_b, half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
+			if act {
+				gap_cnt = 0
+				if ex > cand_ex {
+					cand_ex  = ex
+					cand_b   = scan_b
+					cand_dbm = pdbm
+					cand_snr = snr
+					cand_z   = zv
+				}
+			} else {
+				gap_cnt += 1
+				if gap_cnt > bridge_bins {
+					break
+				}
+			}
+			scan_b += dir
+			lobe_steps += 1
+		}
+
+		// Reject narrow Zero-IF DC artifacts right on center_freq_hz
+		reject := false
+		if math.abs(cand_b - dc_bin) <= dc_guard_bins {
+			// Only accept near DC if it's a genuinely wide strong station (not a narrow DC residual!)
+			if !is_wbfm || cand_snr < 6.0 {
+				reject = true
+			}
+		}
+
+		// In WBFM broadcast mode, reject narrow 1..5 kHz PC/USB clock oscillators (e.g. 100.000 MHz!)
+		// by verifying BOTH wideband spectral occupancy across +/-32 kHz AND peak-to-wing flatness!
+		// Even a +65 dB narrow clock spur with broad phase-noise skirts drops >25 dB in its +/-12..32 kHz wings.
+		if !reject && is_wbfm {
+			occ_h := max(4, int(math.round(32_000.0 / se.bin_hz)))
+			o_lo := max(b_lo, cand_b - occ_h)
+			o_hi := min(b_hi, cand_b + occ_h)
+			above_cnt := 0
+			tot_cnt := 0
+			peak_k := cand_b
+			peak_p := 0.0
+			for k in o_lo ..= o_hi {
+				tot_cnt += 1
+				pk := se.psd_avg[k]
+				if pk > peak_p {
+					peak_p = pk
+					peak_k = k
+				}
+				if pk > 1.25 * max(1e-20, se.noise_floor[k]) {
+					above_cnt += 1
+				}
+			}
+			if tot_cnt > 0 && f64(above_cnt) / f64(tot_cnt) < 0.35 {
+				reject = true
+			} else {
+				// Peak-to-wing flatness check: real WBFM spreads energy across +/-12..32 kHz,
+				// whereas a narrow carrier/clock spur concentrates >98% power inside +/-4 kHz!
+				w_in  := max(3, int(math.round(12_000.0 / se.bin_hz)))
+				w_out := max(w_in + 2, int(math.round(32_000.0 / se.bin_hz)))
+				wing_sum := 0.0
+				wing_cnt := 0
+				for k in max(b_lo, peak_k - w_out) ..= min(b_hi, peak_k + w_out) {
+					if math.abs(k - peak_k) >= w_in {
+						wing_sum += se.psd_avg[k]
+						wing_cnt += 1
+					}
+				}
+				nf_pk := max(1e-20, se.noise_floor[peak_k])
+				if wing_cnt > 0 && peak_p > 60.0 * nf_pk {
+					wing_avg := wing_sum / f64(wing_cnt)
+					if wing_avg < 0.004 * peak_p {
+						reject = true
+					}
+				}
+			}
+		}
+
+		if !reject {
+			best_b   = cand_b
+			best_dbm = cand_dbm
+			best_snr = cand_snr
+			best_z   = cand_z
+			break
+		}
+
+		// Rejected spur/DC artifact -> advance cleanly past this lobe and continue scanning!
+		b = scan_b + dir * max(2, bridge_bins)
+	}
+
+	if best_b < 0 {
+		return false, 0.0, -200.0, -30.0, 0.0
 	}
 
 	// Carrier refinement: if a sharp discrete carrier dominates inside [best_b - half_sm .. best_b + half_sm]
@@ -847,7 +936,7 @@ spectrum_seek_peak_in_span :: proc(
 	}
 	raw_avg_p := raw_sum_p / f64(max(1, win_r - win_l + 1))
 	use_raw_parabola := false
-	if demod != .WBFM && demod != .WBFM_Stereo && raw_max_p > 3.0 * raw_avg_p {
+	if !is_wbfm && raw_max_p > 3.0 * raw_avg_p {
 		best_b = raw_max_b
 		use_raw_parabola = true
 	}
@@ -861,9 +950,9 @@ spectrum_seek_peak_in_span :: proc(
 			yc = math.log10(max(1e-20, se.psd_avg[best_b]))
 			yr = math.log10(max(1e-20, se.psd_avg[best_b + 1]))
 		} else {
-			_, exl, _, _, _ := eval_bin(se, best_b - 1, half_sm, n, enbw, squelch_enabled, squelch_dbm)
-			_, exc, _, _, _ := eval_bin(se, best_b,     half_sm, n, enbw, squelch_enabled, squelch_dbm)
-			_, exr, _, _, _ := eval_bin(se, best_b + 1, half_sm, n, enbw, squelch_enabled, squelch_dbm)
+			_, exl, _, _, _ := eval_bin(se, best_b - 1, half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
+			_, exc, _, _, _ := eval_bin(se, best_b,     half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
+			_, exr, _, _, _ := eval_bin(se, best_b + 1, half_sm, n, enbw, is_wbfm, squelch_enabled, squelch_dbm)
 			yl = math.log10(max(1e-20, exl))
 			yc = math.log10(max(1e-20, exc))
 			yr = math.log10(max(1e-20, exr))
